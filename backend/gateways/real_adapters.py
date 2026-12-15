@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
 import os
 import httpx
 from dotenv import load_dotenv
