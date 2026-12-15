@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
 import asyncio
+import json
 import os
 import re
 import uuid
@@ -127,6 +128,14 @@ class StateStore:
                     amount_inr DOUBLE PRECISION NOT NULL,
                     refund_status TEXT DEFAULT 'PENDING',
                     refund_reference TEXT,
+                    created_at TIMESTAMPTZ DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS settlement_audit_runs (
+                    audit_id TEXT PRIMARY KEY,
+                    audit_type TEXT NOT NULL,
+                    total_rows INTEGER NOT NULL,
+                    total_leakage_inr DOUBLE PRECISION NOT NULL,
+                    summary_json TEXT NOT NULL,
                     created_at TIMESTAMPTZ DEFAULT NOW()
                 );
                 """
@@ -750,6 +759,118 @@ class StateStore:
             "storage": "memory_fallback",
             "recent_webhook_events": list(self._mem_webhook_events.values())[-limit:],
             "duplicate_capture_alerts": list(self._mem_duplicate_alerts.values())[-limit:],
+        }
+
+    async def get_live_audit_dataset(self, stale_minutes: int = 30) -> Dict[str, Any]:
+        self._ensure_reconcile_mem()
+        if not hasattr(self, "_mem_audit_runs"):
+            self._mem_audit_runs: List[Dict[str, Any]] = []
+        if self.pg_pool:
+            async with self.pg_pool.acquire() as conn:
+                txs = await conn.fetch(
+                    """
+                    SELECT id, amount_inr, bin_prefix, mcc, selected_gateway,
+                           gateway_order_id, gateway_payment_id, parent_order_id,
+                           status, error_reason, created_at, updated_at
+                    FROM payment_transactions
+                    ORDER BY created_at DESC
+                    LIMIT 2000
+                    """
+                )
+                stuck = await conn.fetch(
+                    """
+                    SELECT id, amount_inr, selected_gateway, gateway_order_id, created_at
+                    FROM payment_transactions
+                    WHERE status = 'PROCESSING'
+                      AND created_at < NOW() - ($1::int * INTERVAL '1 minute')
+                    ORDER BY created_at ASC
+                    LIMIT 200
+                    """,
+                    int(max(stale_minutes, 1)),
+                )
+                alerts = await conn.fetch(
+                    """
+                    SELECT alert_id, base_order_id, primary_tx_id, primary_gateway,
+                           duplicate_tx_id, duplicate_gateway, amount_inr,
+                           refund_status, refund_reference, created_at
+                    FROM duplicate_capture_alerts
+                    ORDER BY created_at DESC
+                    LIMIT 500
+                    """
+                )
+                return {
+                    "storage": "postgres",
+                    "transactions": [dict(r) for r in txs],
+                    "stuck_processing": [dict(r) for r in stuck],
+                    "duplicate_alerts": [dict(r) for r in alerts],
+                }
+        return {
+            "storage": "memory_fallback",
+            "transactions": list(self._mem_txs.values()),
+            "stuck_processing": [
+                t for t in self._mem_txs.values() if t.get("status") == "PROCESSING"
+            ],
+            "duplicate_alerts": list(self._mem_duplicate_alerts.values()),
+        }
+
+    async def save_settlement_audit_run(
+        self,
+        audit_id: str,
+        audit_type: str,
+        total_rows: int,
+        total_leakage_inr: float,
+        summary: Dict[str, Any],
+    ) -> None:
+        self._ensure_reconcile_mem()
+        if not hasattr(self, "_mem_audit_runs"):
+            self._mem_audit_runs = []
+        summary_json = json.dumps(summary, default=str)
+        if self.pg_pool:
+            async with self.pg_pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO settlement_audit_runs (
+                        audit_id, audit_type, total_rows, total_leakage_inr, summary_json
+                    )
+                    VALUES ($1, $2, $3, $4, $5)
+                    ON CONFLICT (audit_id) DO NOTHING
+                    """,
+                    audit_id,
+                    audit_type,
+                    int(total_rows),
+                    float(total_leakage_inr),
+                    summary_json,
+                )
+            return
+        self._mem_audit_runs.append(
+            {
+                "audit_id": audit_id,
+                "audit_type": audit_type,
+                "total_rows": int(total_rows),
+                "total_leakage_inr": float(total_leakage_inr),
+                "summary_json": summary_json,
+            }
+        )
+
+    async def get_settlement_audit_history(self, limit: int = 20) -> Dict[str, Any]:
+        self._ensure_reconcile_mem()
+        if not hasattr(self, "_mem_audit_runs"):
+            self._mem_audit_runs = []
+        if self.pg_pool:
+            async with self.pg_pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT audit_id, audit_type, total_rows, total_leakage_inr, created_at
+                    FROM settlement_audit_runs
+                    ORDER BY created_at DESC
+                    LIMIT $1
+                    """,
+                    min(max(int(limit), 1), 100),
+                )
+                return {"storage": "postgres", "runs": [dict(r) for r in rows]}
+        return {
+            "storage": "memory_fallback",
+            "runs": self._mem_audit_runs[-limit:][::-1],
         }
 
     async def close(self) -> None:

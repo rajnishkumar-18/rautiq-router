@@ -102,4 +102,13 @@ Rautiq supports zero-downtime routing policy changes synced across FastAPI, Redi
 - **Rust Hot-Path Enforcement:** Syncs active rule updates live to `POST /v1/sync-rules` on `:8080` so sub-millisecond routing decisions (`~0.79ms`) reflect policy changes immediately without restarts.
 - **Verified E2E Suite:** `python scripts/test_rule_engine_e2e.py` (5/5 tests passing with live Redis hot-reload and Rust enforcement).
 
+## Automated Settlement Reconciliation & MDR Fee-Leak Detector
+
+Rautiq audits both live PostgreSQL transaction ledgers and uploaded gateway settlement CSVs to detect silent revenue leakage:
+
+- **Live Ledger Audit (`GET /v1/audit/settlement-live`):** Aggregates captured GMV, contracted MDR vs. optimal routing headroom, recoverable soft-decline revenue, stale `PROCESSING` orders, and pending double-capture refund exposure directly from PostgreSQL.
+- **Settlement CSV Reconciliation (`POST /v1/audit/settlement-csv`):** Cross-checks gateway payout rows against contracted MDR + 18% GST schedules and `payment_transactions` to flag MDR overcharges, net payout short-settlements, orphan settlements, and unsettled captured orders (`missing_payouts`).
+- **Persistent Audit Trail (`GET /v1/audit/history`):** Persists every reconciliation run into `settlement_audit_runs` for FinOps dispute tracking.
+- **Verified E2E Suite:** `python scripts/test_settlement_audit_e2e.py` (5/5 tests passing against live PostgreSQL).
+
 ? 2026 Rajnish Kumar. All Rights Reserved ? Open for Portfolio & Technical Evaluation Only.

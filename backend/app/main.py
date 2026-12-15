@@ -712,3 +712,37 @@ async def delete_dynamic_rule(rule_id: str):
         "rule_id": rule_id,
         "rule_version": rule_engine.version,
     }
+
+
+# --- Option 4: Automated Settlement Reconciliation & MDR Fee-Leak Detector ---
+from .settlement_audit import reconcile_settlement_csv, run_live_settlement_audit
+
+
+@app.get("/v1/audit/settlement-live", tags=["Settlement & Fee-Leak Detector"])
+async def settlement_live_audit_endpoint(stale_minutes: int = 30):
+    return await run_live_settlement_audit(
+        state_store=state_store,
+        stale_minutes=stale_minutes,
+        persist=True,
+    )
+
+
+@app.post("/v1/audit/settlement-csv", tags=["Settlement & Fee-Leak Detector"])
+async def settlement_csv_audit_endpoint(
+    file: UploadFile = File(...),
+    gateway: str | None = None,
+):
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty settlement CSV uploaded")
+    return await reconcile_settlement_csv(
+        csv_bytes=raw,
+        state_store=state_store,
+        gateway_filter=gateway,
+        persist=True,
+    )
+
+
+@app.get("/v1/audit/history", tags=["Settlement & Fee-Leak Detector"])
+async def settlement_audit_history_endpoint(limit: int = 20):
+    return await state_store.get_settlement_audit_history(limit=limit)
