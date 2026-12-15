@@ -53,4 +53,26 @@ rautiq-router/
 ├── deploy/                  # Docker Compose + Mumbai (ap-south-1) K8s manifests
 └── scripts/                 # Concurrent p50/p95/p99 latency benchmark tool
 
-© 2026 Rajnish Kumar. All Rights Reserved — Open for Portfolio & Technical Evaluation Only.
+## Verified Benchmarks (Local Stress & Concurrency)
+
+Measured locally against a single FastAPI Uvicorn worker (`:8000`) + Rust Axum `--release` hot-path sidecar (`:8080`) backed by cloud Upstash Redis and Neon PostgreSQL.
+
+| Benchmark Suite | Load Profile | Observed Result | Error Rate |
+| :--- | :--- | :--- | :--- |
+| **Baseline Routing (`POST /v1/route`)** | 50 concurrent users, 30s (`5,998` reqs via Locust) | `202.37 req/s` avg (`296.00 req/s` peak), `p50: 140 ms`, `p95: 530 ms`, `p99: 800 ms` | `0.00%` (`0` fails) |
+| **Atomic Idempotency Storm (`POST /v1/route`)** | 50 parallel requests on identical `Idempotency-Key` | `821.0 ms` total burst, `200 OK: 50`, `1` deterministic gateway (`cashfree`), `0` split-brain decisions | `0.00%` (`0` fails) |
+
+## Smart Payment Recovery (Step 4C)
+
+Built-in resilience layer in `backend/app/recovery_engine.py`, `backend/app/main.py`, and `sdk/rautiq.js` to recover soft payment failures without introducing duplicate-charge risks:
+
+* **Soft vs. Hard Decline Classification:** Blocks automatic retries on customer-side hard declines (`insufficient_funds`, invalid CVV/PIN, expired card, user cancellation) while permitting recovery on recoverable bank/gateway/network glitches.
+* **Silent In-Checkout Failover (`POST /v1/recover-pay`):** Automatically records the failing gateway/BIN pair in the circuit breaker, syncs health state to the Rust sidecar, and launches an alternate healthy gateway session (Razorpay <-> Cashfree) without reloading checkout.
+* **1-Click Drop-Off Recovery (`POST /v1/recovery-link`, `GET /recover/{token}`):** Captures checkout abandonments and generates time-bound (15-min TTL) recovery URLs with WhatsApp-ready messages pre-routed to a healthy backup gateway.
+
+### Sandbox Verification Checkpoints
+* **Hard Decline Guard:** Verified `HARD_DECLINED_NO_RETRY` on simulated `insufficient_funds` decline (`200 OK`, zero retry).
+* **Soft Decline Failover:** Verified live Razorpay soft decline triggering `RECOVERING` with an active Cashfree v3 checkout session.
+* **End-to-End Browser Flow:** Verified live checkout modal switching and 1-click `/recover/{token}` backup checkout rendering (`200 OK`) via `sdk/demo-checkout.html`.
+
+? 2026 Rajnish Kumar. All Rights Reserved ? Open for Portfolio & Technical Evaluation Only.

@@ -1,11 +1,13 @@
 import asyncio
 import os
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import asyncpg
 import redis.asyncio as aioredis
+from dotenv import load_dotenv
 
-# Atomic Lua script prevents race conditions when 1,000+ requests update counters simultaneously
+load_dotenv()
+
 LUA_UPDATE_STATS = """
 local key = KEYS[1]
 local reward = tonumber(ARGV[1])
@@ -23,12 +25,14 @@ return 1
 class StateStore:
     def __init__(self) -> None:
         self.redis_url: Optional[str] = os.getenv("REDIS_URL")
-        self.database_url: Optional[str] = os.getenv("DATABASE_URL")
+        raw_db_url: Optional[str] = os.getenv("DATABASE_URL")
+        self.database_url: Optional[str] = (
+            raw_db_url.replace("postgres://", "postgresql://", 1) if raw_db_url else None
+        )
         self.redis_client: Optional[aioredis.Redis] = None
         self.lua_script = None
         self.pg_pool: Optional[asyncpg.Pool] = None
 
-        # Local RAM mirror keeps /v1/route under 10ms without waiting on cloud network hops
         self.local_stats: Dict[str, Dict[str, float]] = {}
         self._lock = asyncio.Lock()
         self._sync_task: Optional[asyncio.Task] = None
@@ -70,9 +74,26 @@ class StateStore:
                 );
                 """
             )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS payment_transactions (
+                    id TEXT PRIMARY KEY,
+                    idempotency_key TEXT UNIQUE NOT NULL,
+                    amount_inr DOUBLE PRECISION NOT NULL,
+                    bin_prefix VARCHAR(6),
+                    mcc VARCHAR(4) DEFAULT '5411',
+                    selected_gateway TEXT NOT NULL,
+                    gateway_order_id TEXT,
+                    status TEXT DEFAULT 'INITIATED',
+                    attempt_count INTEGER DEFAULT 1,
+                    error_reason TEXT,
+                    created_at TIMESTAMPTZ DEFAULT NOW(),
+                    updated_at TIMESTAMPTZ DEFAULT NOW()
+                );
+                """
+            )
 
     async def _sync_loop(self) -> None:
-        """Pulls latest Redis gateway counters into local RAM every 500ms."""
         while True:
             try:
                 if self.redis_client:
@@ -86,7 +107,6 @@ class StateStore:
                                 "latency_sum": float(raw.get("latency_sum", 0)),
                             }
             except Exception:
-                # Fail-open: keep using local RAM if cloud Redis briefly hiccups
                 pass
             await asyncio.sleep(0.5)
 
@@ -124,6 +144,114 @@ class StateStore:
                 )
             except Exception:
                 pass
+
+    async def acquire_idempotency_lock(self, idempotency_key: str, ttl_seconds: int = 30) -> bool:
+        if not self.redis_client:
+            return True
+        locked = await self.redis_client.set(
+            f"lock:pay:{idempotency_key}", "1", nx=True, ex=ttl_seconds
+        )
+        return bool(locked)
+
+    async def record_gateway_failure(
+        self, gateway: str, bin_prefix: str = "ALL", window_sec: int = 60
+    ) -> int:
+        if not self.redis_client:
+            return 0
+        key = f"fail:{gateway}:{bin_prefix}"
+        count = await self.redis_client.incr(key)
+        if count == 1:
+            await self.redis_client.expire(key, window_sec)
+        return int(count)
+
+    async def is_gateway_tripped(
+        self, gateway: str, bin_prefix: str = "ALL", threshold: int = 3
+    ) -> bool:
+        if not self.redis_client:
+            return False
+        val = await self.redis_client.get(f"fail:{gateway}:{bin_prefix}")
+        return int(val) >= threshold if val else False
+
+    async def create_payment_transaction(
+        self,
+        tx_id: str,
+        idempotency_key: str,
+        amount_inr: float,
+        selected_gateway: str,
+        bin_prefix: Optional[str] = None,
+        mcc: str = "5411",
+        gateway_order_id: Optional[str] = None,
+        status: str = "INITIATED",
+    ) -> Optional[Dict[str, Any]]:
+        if not self.pg_pool:
+            return None
+        async with self.pg_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                INSERT INTO payment_transactions (
+                    id, idempotency_key, amount_inr, bin_prefix, mcc,
+                    selected_gateway, gateway_order_id, status
+                )
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                RETURNING *
+                """,
+                tx_id,
+                idempotency_key,
+                amount_inr,
+                bin_prefix[:6] if bin_prefix else None,
+                mcc,
+                selected_gateway,
+                gateway_order_id,
+                status,
+            )
+            if row:
+                return dict(row)
+            existing = await conn.fetchrow(
+                "SELECT * FROM payment_transactions WHERE idempotency_key = $1",
+                idempotency_key,
+            )
+            return dict(existing) if existing else None
+
+    async def update_payment_status_locked(
+        self,
+        tx_id: str,
+        new_status: str,
+        gateway_order_id: Optional[str] = None,
+        error_reason: Optional[str] = None,
+        increment_attempt: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        if not self.pg_pool:
+            return None
+        async with self.pg_pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT * FROM payment_transactions WHERE id = $1 FOR UPDATE",
+                    tx_id,
+                )
+                if not row:
+                    return None
+                if row["status"] == "SUCCESS":
+                    return dict(row)
+
+                updated = await conn.fetchrow(
+                    """
+                    UPDATE payment_transactions
+                    SET status = $2,
+                        gateway_order_id = COALESCE($3, gateway_order_id),
+                        error_reason = COALESCE($4, error_reason),
+                        attempt_count = attempt_count + $5,
+                        updated_at = NOW()
+                    WHERE id = $1
+                    RETURNING *
+                    """,
+                    tx_id,
+                    new_status,
+                    gateway_order_id,
+                    error_reason,
+                    1 if increment_attempt else 0,
+                )
+                return dict(updated) if updated else None
 
     async def log_to_postgres(
         self,

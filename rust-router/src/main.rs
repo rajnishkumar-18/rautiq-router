@@ -15,7 +15,7 @@ use std::{
     time::Instant,
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct GatewayProfile {
     mdr_rate: f64,
     prior_sr: f64,
@@ -35,6 +35,7 @@ struct PaymentContext {
     currency: String,
     #[serde(default = "default_method")]
     payment_method: String,
+    #[serde(default = "default_bank")]
     issuer_bank: String,
     #[serde(default)]
     card_bin: Option<String>,
@@ -46,6 +47,17 @@ struct PaymentContext {
     allow_stablecoin: bool,
     #[serde(default = "default_fx_bps")]
     fx_spread_bps: f64,
+    #[serde(default)]
+    allowed_gateways: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct SyncGatewayState {
+    gateway: String,
+    prior_sr: Option<f64>,
+    pre_failure_risk: Option<f64>,
+    circuit_open: Option<bool>,
+    mdr_rate: Option<f64>,
 }
 
 fn default_currency() -> String {
@@ -53,6 +65,9 @@ fn default_currency() -> String {
 }
 fn default_method() -> String {
     "UPI".to_string()
+}
+fn default_bank() -> String {
+    "UNKNOWN".to_string()
 }
 fn default_true() -> bool {
     true
@@ -137,6 +152,50 @@ async fn health() -> Json<Value> {
     }))
 }
 
+async fn get_gateway_state(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let gws = state.gateways.read().unwrap();
+    Json(json!({ "gateways": *gws }))
+}
+
+async fn sync_gateway_state(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<SyncGatewayState>,
+) -> impl IntoResponse {
+    let mut gws = state.gateways.write().unwrap();
+    let entry = gws
+        .entry(payload.gateway.clone())
+        .or_insert(GatewayProfile {
+            mdr_rate: 0.02,
+            prior_sr: 0.94,
+            pre_failure_risk: 0.0,
+            circuit_open: false,
+        });
+
+    if let Some(sr) = payload.prior_sr {
+        entry.prior_sr = sr.clamp(0.0, 1.0);
+    }
+    if let Some(risk) = payload.pre_failure_risk {
+        entry.pre_failure_risk = risk.clamp(0.0, 1.0);
+    }
+    if let Some(open) = payload.circuit_open {
+        entry.circuit_open = open;
+    }
+    if let Some(mdr) = payload.mdr_rate {
+        entry.mdr_rate = mdr;
+    }
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "synced",
+            "gateway": payload.gateway,
+            "prior_sr": entry.prior_sr,
+            "pre_failure_risk": entry.pre_failure_risk,
+            "circuit_open": entry.circuit_open
+        })),
+    )
+}
+
 async fn route_payment(
     State(state): State<Arc<AppState>>,
     Json(raw_payload): Json<Value>,
@@ -164,50 +223,59 @@ async fn route_payment(
         }
     };
 
-    // 2. Next-Gen AI Microtransaction & Hybrid USDC Cross-Border Check
-    let is_micro = ctx.is_ai_agent
-        || (ctx.currency.eq_ignore_ascii_case("INR") && ctx.amount <= 50.0)
-        || (!ctx.currency.eq_ignore_ascii_case("INR") && ctx.amount <= 1.0);
+    let has_allowed = ctx
+        .allowed_gateways
+        .as_ref()
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
 
-    if is_micro {
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let resp = RouteResponse {
-            transaction_id: ctx.transaction_id,
-            selected_gateway: "ai_micro_rail".to_string(),
-            fallback_gateways: vec!["hdfc_direct".to_string(), "cashfree".to_string()],
-            routing_strategy: "AI_MICROTRANSACTION_BATCH_RAIL".to_string(),
-            predicted_sr: 0.996,
-            mdr_rate: 0.0015,
-            pre_failure_risk: 0.0,
-            decision_reason: "Rust hot path routed AI agent microtransaction to 0.15% metered rail."
-                .to_string(),
-            decision_latency_ms: (elapsed_ms * 1000.0).round() / 1000.0,
-            engine: "rust-axum-hotpath",
-        };
-        return (StatusCode::OK, Json(serde_json::to_value(resp).unwrap()));
-    }
+    // 2. Next-Gen AI Microtransaction & Hybrid USDC Cross-Border Check (when not restricted to live fiat gateways)
+    if !has_allowed {
+        let is_micro = ctx.is_ai_agent
+            || (ctx.currency.eq_ignore_ascii_case("INR") && ctx.amount <= 50.0)
+            || (!ctx.currency.eq_ignore_ascii_case("INR") && ctx.amount <= 1.0);
 
-    let is_intl = ctx.is_cross_border || !ctx.currency.eq_ignore_ascii_case("INR");
-    if is_intl && ctx.allow_stablecoin {
-        let fiat_all_in = 0.029 + (ctx.fx_spread_bps / 10000.0);
-        if 0.0040 < fiat_all_in {
+        if is_micro {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let resp = RouteResponse {
                 transaction_id: ctx.transaction_id,
-                selected_gateway: "usdc_rail".to_string(),
-                fallback_gateways: vec!["razorpay".to_string()],
-                routing_strategy: "USDC_STABLECOIN_CROSS_BORDER".to_string(),
-                predicted_sr: 0.992,
-                mdr_rate: 0.0040,
+                selected_gateway: "ai_micro_rail".to_string(),
+                fallback_gateways: vec!["hdfc_direct".to_string(), "cashfree".to_string()],
+                routing_strategy: "AI_MICROTRANSACTION_BATCH_RAIL".to_string(),
+                predicted_sr: 0.996,
+                mdr_rate: 0.0015,
                 pre_failure_risk: 0.0,
-                decision_reason: format!(
-                    "Rust hot path bypassed {:.2}% Fiat+FX for 0.40% T+0 USDC rail.",
-                    fiat_all_in * 100.0
-                ),
+                decision_reason:
+                    "Rust hot path routed AI agent microtransaction to 0.15% metered rail."
+                        .to_string(),
                 decision_latency_ms: (elapsed_ms * 1000.0).round() / 1000.0,
                 engine: "rust-axum-hotpath",
             };
             return (StatusCode::OK, Json(serde_json::to_value(resp).unwrap()));
+        }
+
+        let is_intl = ctx.is_cross_border || !ctx.currency.eq_ignore_ascii_case("INR");
+        if is_intl && ctx.allow_stablecoin {
+            let fiat_all_in = 0.029 + (ctx.fx_spread_bps / 10000.0);
+            if 0.0040 < fiat_all_in {
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let resp = RouteResponse {
+                    transaction_id: ctx.transaction_id,
+                    selected_gateway: "usdc_rail".to_string(),
+                    fallback_gateways: vec!["razorpay".to_string()],
+                    routing_strategy: "USDC_STABLECOIN_CROSS_BORDER".to_string(),
+                    predicted_sr: 0.992,
+                    mdr_rate: 0.0040,
+                    pre_failure_risk: 0.0,
+                    decision_reason: format!(
+                        "Rust hot path bypassed {:.2}% Fiat+FX for 0.40% T+0 USDC rail.",
+                        fiat_all_in * 100.0
+                    ),
+                    decision_latency_ms: (elapsed_ms * 1000.0).round() / 1000.0,
+                    engine: "rust-axum-hotpath",
+                };
+                return (StatusCode::OK, Json(serde_json::to_value(resp).unwrap()));
+            }
         }
     }
 
@@ -216,6 +284,12 @@ async fn route_payment(
     let mut rng = rand::thread_rng();
     let mut scored: Vec<(String, f64, &GatewayProfile)> = gws
         .iter()
+        .filter(|(name, _)| match &ctx.allowed_gateways {
+            Some(allowed) if !allowed.is_empty() => {
+                allowed.iter().any(|a| a.eq_ignore_ascii_case(name))
+            }
+            _ => true,
+        })
         .filter(|(_, p)| !p.circuit_open)
         .filter(|(_, p)| !(ctx.amount >= 5000.0 && p.pre_failure_risk >= 0.50))
         .map(|(name, prof)| {
@@ -241,8 +315,15 @@ async fn route_payment(
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     let (chosen, _, chosen_prof) = scored.first().cloned().unwrap_or_else(|| {
-        let fallback_prof = gws.get("hdfc_direct").unwrap();
-        ("hdfc_direct".to_string(), 0.0, fallback_prof)
+        ctx.allowed_gateways
+            .as_ref()
+            .and_then(|v| v.first())
+            .and_then(|name| gws.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
+            .map(|(k, p)| (k.clone(), 0.0, p))
+            .unwrap_or_else(|| {
+                let fallback_prof = gws.get("razorpay").unwrap();
+                ("razorpay".to_string(), 0.0, fallback_prof)
+            })
     });
 
     let fallbacks: Vec<String> = scored
@@ -324,6 +405,8 @@ async fn main() {
 
     let app = Router::new()
         .route("/health", get(health))
+        .route("/v1/state", get(get_gateway_state))
+        .route("/v1/sync-state", post(sync_gateway_state))
         .route("/v1/route", post(route_payment))
         .with_state(state);
 

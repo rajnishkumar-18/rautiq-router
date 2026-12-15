@@ -1,0 +1,92 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Rautiq Fail-Open &amp; Smart Recovery Demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 600px; margin: 40px auto; padding: 0 16px; background: #0f172a; color: #e2e8f0; }
+    .card { background: #1e293b; padding: 24px; border-radius: 12px; border: 1px solid #334155; }
+    button { padding: 12px 16px; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; margin-right: 8px; margin-top: 12px; }
+    .primary { background: #22c55e; color: #052e16; }
+    .danger { background: #f59e0b; color: #451a03; }
+    .banner { display: none; margin-top: 16px; padding: 12px 14px; border-radius: 8px; font-size: 14px; line-height: 1.5; }
+    .banner.recover { background: #1e3a8a; border: 1px solid #3b82f6; color: #dbeafe; }
+    .banner.dropoff { background: #3f2e0a; border: 1px solid #f59e0b; color: #fef3c7; }
+    .banner a { color: #38bdf8; font-weight: 600; word-break: break-all; }
+    pre { background: #020617; padding: 14px; border-radius: 8px; overflow-x: auto; font-size: 13px; margin-top: 16px; white-space: pre-wrap; word-break: break-word; }
+  </style>
+  <script src="/sdk/rautiq.js"></script>
+</head>
+<body>
+  <div class="card">
+    <h2>Rautiq D2C Checkout Demo</h2>
+    <p>Order Amount: <strong>&#8377;499</strong> (Sandbox Mode)</p>
+    <button class="primary" onclick="payLive()">Pay &#8377;499 (Live Smart Route)</button>
+    <button class="danger" onclick="testFailOpen()">Simulate Rautiq Down (Fail-Open)</button>
+
+    <div id="recoveryBanner" class="banner"></div>
+    <pre id="log">Ready. Click a button to test...</pre>
+  </div>
+
+  <script>
+    const logEl = document.getElementById("log");
+    const bannerEl = document.getElementById("recoveryBanner");
+    let publicKey = "";
+
+    function log(title, obj) {
+      logEl.textContent = `[${new Date().toLocaleTimeString()}] ${title}\n` + JSON.stringify(obj, null, 2);
+    }
+
+    function showBanner(type, html) {
+      bannerEl.className = `banner ${type}`;
+      bannerEl.innerHTML = html;
+      bannerEl.style.display = "block";
+    }
+
+    fetch("/v1/sdk/public-config")
+      .then((r) => r.json())
+      .then((cfg) => { publicKey = cfg.razorpay_key_id; });
+
+    function payLive() {
+      bannerEl.style.display = "none";
+      Rautiq.init({
+        apiBase: window.location.origin,
+        timeoutMs: 2500,
+        mode: "sandbox",
+        razorpayKeyId: publicKey,
+        onFailOpen: (info) => log("FAIL-OPEN TRIGGERED (Switching to Direct Gateway)", info),
+      });
+      Rautiq.pay({
+        amountInr: 499,
+        onRouted: (data) => log("ROUTED BY RAUTIQ - OPENING CHECKOUT", data),
+        onRecovering: (rec) => {
+          showBanner(
+            "recover",
+            `<strong>Smart Recovery Active:</strong> Soft decline on <b>${rec.failed_gateway.toUpperCase()}</b>. Silently switching to <b>${rec.gateway.toUpperCase()}</b>...`
+          );
+          log("SMART RECOVERY TRIGGERED (SILENT FAILOVER)", rec);
+        },
+        onDropoff: (link) => {
+          showBanner(
+            "dropoff",
+            `<strong>Checkout Drop-Off Captured!</strong><br/>1-Click Recovery Link: <a href="${link.recovery_url}" target="_blank">${link.recovery_url}</a><br/><small>${link.whatsapp_message}</small>`
+          );
+          log("1-CLICK DROP-OFF RECOVERY LINK GENERATED", link);
+        },
+        onSuccess: (res) => log("PAYMENT SUCCESS", res),
+        onFailure: (err) => log("PAYMENT FAILED", err),
+      });
+    }
+
+    function testFailOpen() {
+      bannerEl.style.display = "none";
+      Rautiq.init({
+        apiBase: "http://127.0.0.1:9999",
+        timeoutMs: 500,
+        onFailOpen: (info) => log("FAIL-OPEN SUCCESS! Direct Razorpay fallback activated in under 500ms", info),
+      });
+      Rautiq.pay({ amountInr: 499 });
+    }
+  </script>
+</body>
+</html>
