@@ -1,4 +1,5 @@
-﻿import asyncio
+# Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
+import asyncio
 import secrets
 import time
 from typing import Any, Dict, List, Optional, Tuple

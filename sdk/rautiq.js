@@ -1,4 +1,5 @@
-﻿(function (global) {
+// Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
+(function (global) {
   const loadedScripts = {};
   let config = {
     apiBase: "http://127.0.0.1:8000",

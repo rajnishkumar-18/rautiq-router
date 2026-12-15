@@ -1,3 +1,4 @@
+// Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
 use axum::{
     extract::State,
     http::StatusCode,

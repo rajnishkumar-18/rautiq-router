@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
 import os
 from pathlib import Path
 from fastapi.responses import FileResponse

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
 import os
 from typing import Dict, List, Optional, Tuple
 import httpx
