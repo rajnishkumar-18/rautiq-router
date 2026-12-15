@@ -1,3 +1,4 @@
+# Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
 import os
 import random
 import time
@@ -127,7 +128,7 @@ def send_batch(n: int = 8, use_self_healing: bool = True):
 
 st.title("Rautiq — Autonomous AI Payment Router")
 st.caption(
-    f"v2.2.0 | Predictive Pre-Failure Radar + Self-Healing Cascade + LLM Co-Pilot | Zero-PAN PCI Active | Backend: {API_URL}"
+    f"v2.5.0 | Predictive Radar + Cost Routing + Hot-Reload Rules + Settlement Audit | Zero-PAN PCI Active | Backend: {API_URL}"
 )
 
 with st.sidebar:
@@ -191,11 +192,14 @@ with st.sidebar:
         MDR_MAP["paytm_pg"] = 0.014
 
 
-tab_radar, tab_healing, tab_copilot = st.tabs(
+tab_radar, tab_healing, tab_copilot, tab_rules, tab_webhooks, tab_audit = st.tabs(
     [
         "1. Live Chaos & Predictive Radar",
         "2. Autonomous Self-Healing Lab",
         "3. LLM Merchant Co-Pilot",
+        "4. Dynamic Rules (Hot-Reload)",
+        "5. Webhooks & Double-Capture Guard",
+        "6. Settlement & Fee-Leak Audit",
     ]
 )
 
@@ -414,6 +418,186 @@ with tab_copilot:
             st.caption("No custom merchant rules active. Rautiq Bandit + Predictive Radar is in full autonomous control.")
     except Exception as exc:
         st.error(f"Could not fetch active policies: {exc}")
+
+
+
+# ==============================================================================
+# TAB 4: DYNAMIC MERCHANT RULE ENGINE (HOT-RELOAD + REDIS/RUST SYNC)
+# ==============================================================================
+with tab_rules:
+    st.subheader("Dynamic Merchant Rule Engine (Zero-Downtime Hot-Reload)")
+    st.caption("Rules sync live to PolicyStore, Upstash Redis, and the Rust (:8080) hot-path router without restarts.")
+
+    c_form, c_list = st.columns([1, 1.4])
+    with c_form:
+        st.markdown("#### Create / Upsert Routing Rule")
+        with st.form("dynamic_rule_form", clear_on_submit=True):
+            r_desc = st.text_input("Rule Description", value="Prefer cashfree on high-ticket card orders")
+            r_action = st.selectbox("Action", ["PREFER_GATEWAY", "BLOCK_GATEWAY"])
+            r_gw = st.selectbox("Target Gateway", ["cashfree", "razorpay", "payu", "hdfc_direct"])
+            c1, c2 = st.columns(2)
+            r_min = c1.number_input("Min Amount (INR)", min_value=0.0, value=10000.0, step=500.0)
+            r_max = c2.number_input("Max Amount (INR, 0 = none)", min_value=0.0, value=0.0, step=1000.0)
+            c3, c4 = st.columns(2)
+            r_method = c3.selectbox("Payment Method", ["ANY", "CARD", "UPI", "NETBANKING"])
+            r_bin = c4.text_input("Card BIN Prefix (optional)", value="")
+            c5, c6 = st.columns(2)
+            r_bank = c5.text_input("Issuer Bank (optional)", value="")
+            r_prio = c6.number_input("Priority (lower runs first)", min_value=1, max_value=999, value=50)
+            submitted = st.form_submit_button("Hot-Reload Rule", type="primary")
+            if submitted:
+                payload = {
+                    "description": r_desc.strip() or "Custom routing rule",
+                    "action": r_action,
+                    "target_gateway": r_gw,
+                    "min_amount": r_min if r_min > 0 else None,
+                    "max_amount": r_max if r_max > 0 else None,
+                    "payment_method": None if r_method == "ANY" else r_method,
+                    "bin_prefix": r_bin.strip() or None,
+                    "issuer_bank": r_bank.strip().upper() or None,
+                    "priority": int(r_prio),
+                    "enabled": True,
+                }
+                try:
+                    resp = requests.post(f"{API_URL}/v1/rules", json=payload, timeout=10)
+                    if resp.status_code == 200:
+                        st.success(f"Hot-reloaded rule (version {resp.json().get('rule_version')})")
+                    else:
+                        st.error(f"Rule upsert failed ({resp.status_code}): {resp.text}")
+                except Exception as exc:
+                    st.error(f"API error: {exc}")
+
+    with c_list:
+        hdr1, hdr2 = st.columns([2, 1])
+        hdr1.markdown("#### Active Hot-Reload Rules")
+        if hdr2.button("Force Redis + Rust Reload"):
+            try:
+                rel = requests.post(f"{API_URL}/v1/rules/reload", timeout=10).json()
+                st.success(f"{rel.get('status')} | v{rel.get('rule_version')} ({rel.get('rules_count')} rules)")
+            except Exception as exc:
+                st.error(f"Reload failed: {exc}")
+
+        try:
+            rules_resp = requests.get(f"{API_URL}/v1/rules", timeout=10).json()
+            rules_list = rules_resp.get("rules", [])
+            st.caption(f"Rule Snapshot Version: v{rules_resp.get('rule_version', 1)} | Active Rules: {len(rules_list)}")
+            if rules_list:
+                st.dataframe(pd.DataFrame(rules_list), use_container_width=True, hide_index=True)
+                del_id = st.selectbox("Select Rule ID to Delete", [r["rule_id"] for r in rules_list])
+                if st.button("Delete Selected Rule"):
+                    dres = requests.delete(f"{API_URL}/v1/rules/{del_id}", timeout=10)
+                    if dres.status_code == 200:
+                        st.success(f"Deleted {del_id} and synced rollback.")
+                        st.rerun()
+                    else:
+                        st.error(dres.text)
+            else:
+                st.info("No active hot-reload rules. Add one on the left to test instant Rust sidecar sync.")
+        except Exception as exc:
+            st.error(f"Could not fetch rules: {exc}")
+
+
+# ==============================================================================
+# TAB 5: SIGNED WEBHOOKS & CROSS-ATTEMPT DOUBLE-CAPTURE GUARD
+# ==============================================================================
+with tab_webhooks:
+    st.subheader("Signed Webhooks & Cross-Attempt Double-Capture Guard")
+    st.caption("Tracks HMAC-SHA256 verified Razorpay/Cashfree webhooks, idempotent dedupe, and auto-refund alerts.")
+
+    if st.button("Refresh Reconciliation Status"):
+        st.rerun()
+
+    try:
+        rec = requests.get(f"{API_URL}/v1/reconciliation/status", timeout=10).json()
+        alerts = rec.get("duplicate_capture_alerts") or rec.get("alerts") or []
+        events = rec.get("recent_webhooks") or rec.get("webhook_events") or []
+        total_exposure = sum(float(a.get("amount_inr", 0) or 0) for a in alerts)
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Storage Engine", str(rec.get("storage", "postgres")).upper())
+        k2.metric("Double-Capture Alerts", len(alerts))
+        k3.metric("Protected Duplicate GMV", f"INR {total_exposure:,.2f}")
+        k4.metric("Verified Webhook Events", len(events))
+
+        st.markdown("#### Cross-Attempt Double-Capture Alerts (Auto-Refund Queue)")
+        if alerts:
+            st.dataframe(pd.DataFrame(alerts), use_container_width=True, hide_index=True)
+        else:
+            st.success("Zero active double-capture conflicts detected.")
+
+        if events:
+            st.markdown("#### Recent Verified Webhook Events")
+            st.dataframe(pd.DataFrame(events), use_container_width=True, hide_index=True)
+    except Exception as exc:
+        st.error(f"Could not fetch reconciliation status: {exc}")
+
+
+# ==============================================================================
+# TAB 6: AUTOMATED SETTLEMENT RECONCILIATION & MDR FEE-LEAK DETECTOR
+# ==============================================================================
+with tab_audit:
+    st.subheader("Automated Settlement Reconciliation & MDR Fee-Leak Detector")
+    st.caption("Cross-checks live PostgreSQL payment ledgers and gateway payout CSVs against contracted MDR + 18% GST.")
+
+    a_col1, a_col2 = st.columns(2)
+    with a_col1:
+        st.markdown("#### 1. Live PostgreSQL Ledger Audit")
+        stale_mins = st.number_input("Stale PROCESSING Threshold (mins)", min_value=5, max_value=240, value=30)
+        if st.button("Run Live Ledger Audit", type="primary"):
+            try:
+                live_rep = requests.get(
+                    f"{API_URL}/v1/audit/settlement-live",
+                    params={"stale_minutes": int(stale_mins)},
+                    timeout=15,
+                ).json()
+                exp = live_rep.get("financial_exposure_inr", {})
+                summ = live_rep.get("summary", {})
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Captured GMV", f"INR {exp.get('captured_gmv_inr', 0):,.2f}")
+                m2.metric("MDR Routing Headroom", f"INR {exp.get('mdr_routing_headroom_inr', 0):,.2f}")
+                m3.metric("Actionable Leakage", f"INR {exp.get('total_actionable_leakage_inr', 0):,.2f}")
+                st.json({"summary": summ, "financial_exposure_inr": exp})
+            except Exception as exc:
+                st.error(f"Live audit failed: {exc}")
+
+    with a_col2:
+        st.markdown("#### 2. Gateway Settlement Payout CSV Reconciliation")
+        csv_file = st.file_uploader("Upload Settlement CSV (order_id, gateway, payment_method, gross_amount, fee_charged, tax, settled_amount, utr)", type=["csv"])
+        gw_filter = st.selectbox("Gateway Scope", ["ALL", "razorpay", "cashfree", "payu", "hdfc_direct"])
+        if csv_file is not None and st.button("Reconcile Settlement CSV"):
+            try:
+                params = {} if gw_filter == "ALL" else {"gateway": gw_filter}
+                res = requests.post(
+                    f"{API_URL}/v1/audit/settlement-csv",
+                    params=params,
+                    files={"file": (csv_file.name, csv_file.getvalue(), "text/csv")},
+                    timeout=20,
+                )
+                if res.status_code == 200:
+                    rep = res.json()
+                    lb = rep.get("leakage_breakdown_inr", {})
+                    st.warning(rep.get("recommendation", "Audit completed."))
+                    c1, c2, c3 = st.columns(3)
+                    c1.metric("MDR Overcharge", f"INR {lb.get('mdr_overcharge_inr', 0):,.2f}")
+                    c2.metric("Short Settlements", f"INR {lb.get('short_settlement_inr', 0):,.2f}")
+                    c3.metric("Missing Payout GMV", f"INR {lb.get('missing_payout_gmv_inr', 0):,.2f}")
+                    st.json(rep.get("findings", {}))
+                else:
+                    st.error(f"CSV reconciliation failed ({res.status_code}): {res.text}")
+            except Exception as exc:
+                st.error(f"Upload failed: {exc}")
+
+    st.divider()
+    st.markdown("#### Persisted Audit Run History")
+    try:
+        hist = requests.get(f"{API_URL}/v1/audit/history", params={"limit": 10}, timeout=10).json()
+        runs = hist.get("runs", [])
+        if runs:
+            st.dataframe(pd.DataFrame(runs), use_container_width=True, hide_index=True)
+        else:
+            st.caption("No persisted audit runs yet. Click 'Run Live Ledger Audit' above to create the first run.")
+    except Exception as exc:
+        st.error(f"Could not load audit history: {exc}")
 
 
 if st.session_state.streaming:

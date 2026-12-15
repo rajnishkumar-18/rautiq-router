@@ -111,4 +111,15 @@ Rautiq audits both live PostgreSQL transaction ledgers and uploaded gateway sett
 - **Persistent Audit Trail (`GET /v1/audit/history`):** Persists every reconciliation run into `settlement_audit_runs` for FinOps dispute tracking.
 - **Verified E2E Suite:** `python scripts/test_settlement_audit_e2e.py` (5/5 tests passing against live PostgreSQL).
 
+## FinOps Control Plane Dashboard (`simulator/dashboard.py`)
+
+The 6-tab Streamlit operator console connects directly to the FastAPI control plane (`API_URL`):
+
+1. **Live Chaos & Predictive Radar** ? Real-time gateway SR/latency telemetry and pre-failure risk triggers.
+2. **Autonomous Self-Healing Lab** ? Live cascade recovery execution and attempt logs.
+3. **LLM Merchant Co-Pilot** ? Natural-language diagnostics and policy compiler.
+4. **Dynamic Rules (Hot-Reload)** ? Zero-downtime rule creation, Redis/Rust hot-reload, and deletion.
+5. **Webhooks & Double-Capture Guard** ? Signed webhook event monitor and duplicate-capture auto-refund queue.
+6. **Settlement & Fee-Leak Audit** ? Live PostgreSQL ledger exposure audit, payout CSV reconciliation, and persisted audit history.
+
 ? 2026 Rajnish Kumar. All Rights Reserved ? Open for Portfolio & Technical Evaluation Only.
