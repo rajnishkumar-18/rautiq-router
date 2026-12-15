@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
 import asyncio
 import os
+import re
+import uuid
 from typing import Any, Dict, Optional
 
 import asyncpg
@@ -90,6 +92,42 @@ class StateStore:
                     error_reason TEXT,
                     created_at TIMESTAMPTZ DEFAULT NOW(),
                     updated_at TIMESTAMPTZ DEFAULT NOW()
+                );
+                """
+            )
+            await conn.execute(
+                """
+                ALTER TABLE payment_transactions
+                    ADD COLUMN IF NOT EXISTS parent_order_id TEXT;
+                ALTER TABLE payment_transactions
+                    ADD COLUMN IF NOT EXISTS gateway_payment_id TEXT;
+                CREATE INDEX IF NOT EXISTS idx_payment_tx_parent_order
+                    ON payment_transactions (parent_order_id);
+                CREATE INDEX IF NOT EXISTS idx_payment_tx_gw_order
+                    ON payment_transactions (gateway_order_id);
+                CREATE TABLE IF NOT EXISTS webhook_events (
+                    event_id TEXT PRIMARY KEY,
+                    gateway TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    order_id TEXT,
+                    base_order_id TEXT,
+                    gateway_payment_id TEXT,
+                    payload_hash TEXT NOT NULL,
+                    received_at TIMESTAMPTZ DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS duplicate_capture_alerts (
+                    alert_id TEXT PRIMARY KEY,
+                    base_order_id TEXT NOT NULL,
+                    primary_tx_id TEXT NOT NULL,
+                    primary_gateway TEXT NOT NULL,
+                    primary_payment_id TEXT,
+                    duplicate_tx_id TEXT NOT NULL,
+                    duplicate_gateway TEXT NOT NULL,
+                    duplicate_payment_id TEXT,
+                    amount_inr DOUBLE PRECISION NOT NULL,
+                    refund_status TEXT DEFAULT 'PENDING',
+                    refund_reference TEXT,
+                    created_at TIMESTAMPTZ DEFAULT NOW()
                 );
                 """
             )
@@ -289,6 +327,430 @@ class StateStore:
                 )
         except Exception:
             pass
+
+    def _ensure_reconcile_mem(self) -> None:
+        if not hasattr(self, "_mem_webhook_events"):
+            self._mem_webhook_events: Dict[str, Dict[str, Any]] = {}
+        if not hasattr(self, "_mem_txs"):
+            self._mem_txs: Dict[str, Dict[str, Any]] = {}
+        if not hasattr(self, "_mem_duplicate_alerts"):
+            self._mem_duplicate_alerts: Dict[str, Dict[str, Any]] = {}
+
+    async def record_webhook_event_once(
+        self,
+        event_id: str,
+        gateway: str,
+        event_type: str,
+        order_id: str,
+        base_order_id: str,
+        gateway_payment_id: Optional[str],
+        payload_hash: str,
+        ttl_seconds: int = 86400,
+    ) -> bool:
+        """Atomic webhook deduplication via Redis NX + Postgres ON CONFLICT (with RAM fallback)."""
+        self._ensure_reconcile_mem()
+        redis_key = f"rautiq:wh:evt:{gateway}:{event_id}"
+
+        if self.redis_client:
+            try:
+                acquired = await self.redis_client.set(redis_key, "1", nx=True, ex=ttl_seconds)
+                if not acquired:
+                    return False
+            except Exception:
+                pass
+
+        if self.pg_pool:
+            async with self.pg_pool.acquire() as conn:
+                inserted = await conn.fetchval(
+                    """
+                    INSERT INTO webhook_events (
+                        event_id, gateway, event_type, order_id, base_order_id,
+                        gateway_payment_id, payload_hash
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    ON CONFLICT (event_id) DO NOTHING
+                    RETURNING event_id
+                    """,
+                    event_id,
+                    gateway,
+                    event_type,
+                    order_id,
+                    base_order_id,
+                    gateway_payment_id,
+                    payload_hash,
+                )
+                return inserted is not None
+
+        if event_id in self._mem_webhook_events:
+            return False
+        self._mem_webhook_events[event_id] = {
+            "event_id": event_id,
+            "gateway": gateway,
+            "event_type": event_type,
+            "order_id": order_id,
+            "base_order_id": base_order_id,
+            "gateway_payment_id": gateway_payment_id,
+            "payload_hash": payload_hash,
+        }
+        return True
+
+    async def reconcile_webhook_payment(
+        self,
+        order_id: str,
+        base_order_id: str,
+        gateway: str,
+        canonical_status: str,
+        amount_inr: float,
+        gateway_order_id: Optional[str] = None,
+        gateway_payment_id: Optional[str] = None,
+        error_reason: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Idempotent webhook reconciliation with Cross-Attempt Double-Capture Guard.
+        Uses pg_advisory_xact_lock on base_order_id to serialize concurrent sibling webhooks.
+        """
+        self._ensure_reconcile_mem()
+
+        if self.pg_pool:
+            async with self.pg_pool.acquire() as conn:
+                async with conn.transaction():
+                    # Resolve gateway_order_id -> internal tx_id if needed
+                    lookup = await conn.fetchrow(
+                        """
+                        SELECT id, parent_order_id
+                        FROM payment_transactions
+                        WHERE id = $1 OR ($2::text IS NOT NULL AND gateway_order_id = $2)
+                        LIMIT 1
+                        """,
+                        order_id,
+                        gateway_order_id,
+                    )
+                    resolved_tx_id = lookup["id"] if lookup else order_id
+                    resolved_base = (
+                        (lookup["parent_order_id"] if lookup and lookup["parent_order_id"] else None)
+                        or re.sub(r"_r\d+$", "", resolved_tx_id)
+                        or base_order_id
+                    )
+
+                    # Serialize all attempts for the same base_order_id across workers
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)",
+                        resolved_base,
+                    )
+
+                    row = await conn.fetchrow(
+                        "SELECT * FROM payment_transactions WHERE id = $1 FOR UPDATE",
+                        resolved_tx_id,
+                    )
+                    if not row:
+                        row = await conn.fetchrow(
+                            """
+                            INSERT INTO payment_transactions (
+                                id, idempotency_key, amount_inr, selected_gateway,
+                                gateway_order_id, status, parent_order_id, gateway_payment_id
+                            )
+                            VALUES ($1, $2, $3, $4, $5, 'PROCESSING', $6, $7)
+                            ON CONFLICT (id) DO UPDATE
+                            SET gateway_order_id = COALESCE(EXCLUDED.gateway_order_id, payment_transactions.gateway_order_id),
+                                parent_order_id = COALESCE(payment_transactions.parent_order_id, EXCLUDED.parent_order_id)
+                            RETURNING *
+                            """,
+                            resolved_tx_id,
+                            f"wh_{gateway}_{resolved_tx_id}",
+                            amount_inr if amount_inr > 0 else 0.0,
+                            gateway,
+                            gateway_order_id,
+                            resolved_base,
+                            gateway_payment_id,
+                        )
+
+                    cur_status = row["status"]
+                    tx_amount = float(row["amount_inr"] or amount_inr or 0.0)
+
+                    if canonical_status == "SUCCESS":
+                        if cur_status == "SUCCESS":
+                            return {
+                                "action": "ALREADY_CAPTURED",
+                                "state_changed": False,
+                                "tx_id": resolved_tx_id,
+                                "base_order_id": resolved_base,
+                                "amount_inr": tx_amount,
+                                "bin_prefix": row["bin_prefix"],
+                                "mcc": row["mcc"],
+                            }
+
+                        # Cross-Attempt Double-Capture Check across sibling attempts (e.g., ord_1 & ord_1_r1)
+                        sibling = await conn.fetchrow(
+                            """
+                            SELECT id, selected_gateway, gateway_payment_id
+                            FROM payment_transactions
+                            WHERE COALESCE(parent_order_id, regexp_replace(id, '_r[0-9]+$', '')) = $1
+                              AND status = 'SUCCESS'
+                              AND id <> $2
+                            LIMIT 1
+                            """,
+                            resolved_base,
+                            resolved_tx_id,
+                        )
+                        if sibling:
+                            alert_id = f"dca_{uuid.uuid4().hex[:14]}"
+                            reason = (
+                                f"Double capture detected: primary succeeded on {sibling['id']} "
+                                f"({sibling['selected_gateway']}); duplicate captured on {resolved_tx_id} ({gateway})"
+                            )
+                            await conn.execute(
+                                """
+                                UPDATE payment_transactions
+                                SET status = 'DUPLICATE_CAPTURE_REFUND_REQUIRED',
+                                    parent_order_id = $2,
+                                    gateway_payment_id = COALESCE($3, gateway_payment_id),
+                                    error_reason = $4,
+                                    updated_at = NOW()
+                                WHERE id = $1
+                                """,
+                                resolved_tx_id,
+                                resolved_base,
+                                gateway_payment_id,
+                                reason,
+                            )
+                            await conn.execute(
+                                """
+                                INSERT INTO duplicate_capture_alerts (
+                                    alert_id, base_order_id, primary_tx_id, primary_gateway,
+                                    primary_payment_id, duplicate_tx_id, duplicate_gateway,
+                                    duplicate_payment_id, amount_inr, refund_status
+                                )
+                                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'PENDING')
+                                """,
+                                alert_id,
+                                resolved_base,
+                                sibling["id"],
+                                sibling["selected_gateway"],
+                                sibling["gateway_payment_id"],
+                                resolved_tx_id,
+                                gateway,
+                                gateway_payment_id,
+                                tx_amount,
+                            )
+                            return {
+                                "action": "DUPLICATE_CAPTURE_REFUND_REQUIRED",
+                                "state_changed": True,
+                                "tx_id": resolved_tx_id,
+                                "base_order_id": resolved_base,
+                                "amount_inr": tx_amount,
+                                "bin_prefix": row["bin_prefix"],
+                                "mcc": row["mcc"],
+                                "duplicate_alert": {
+                                    "alert_id": alert_id,
+                                    "primary_tx_id": sibling["id"],
+                                    "primary_gateway": sibling["selected_gateway"],
+                                    "primary_payment_id": sibling["gateway_payment_id"],
+                                    "duplicate_tx_id": resolved_tx_id,
+                                    "duplicate_gateway": gateway,
+                                    "duplicate_payment_id": gateway_payment_id,
+                                },
+                            }
+
+                        await conn.execute(
+                            """
+                            UPDATE payment_transactions
+                            SET status = 'SUCCESS',
+                                parent_order_id = $2,
+                                gateway_order_id = COALESCE($3, gateway_order_id),
+                                gateway_payment_id = COALESCE($4, gateway_payment_id),
+                                updated_at = NOW()
+                            WHERE id = $1
+                            """,
+                            resolved_tx_id,
+                            resolved_base,
+                            gateway_order_id,
+                            gateway_payment_id,
+                        )
+                        return {
+                            "action": "CAPTURED",
+                            "state_changed": True,
+                            "tx_id": resolved_tx_id,
+                            "base_order_id": resolved_base,
+                            "amount_inr": tx_amount,
+                            "bin_prefix": row["bin_prefix"],
+                            "mcc": row["mcc"],
+                        }
+
+                    if canonical_status == "FAILED":
+                        if cur_status in ("SUCCESS", "DUPLICATE_CAPTURE_REFUND_REQUIRED", "REFUNDED"):
+                            return {
+                                "action": "IGNORED_TERMINAL_STATE",
+                                "state_changed": False,
+                                "tx_id": resolved_tx_id,
+                                "base_order_id": resolved_base,
+                                "amount_inr": tx_amount,
+                                "bin_prefix": row["bin_prefix"],
+                                "mcc": row["mcc"],
+                            }
+                        await conn.execute(
+                            """
+                            UPDATE payment_transactions
+                            SET status = 'FAILED',
+                                parent_order_id = $2,
+                                gateway_payment_id = COALESCE($3, gateway_payment_id),
+                                error_reason = COALESCE($4, error_reason),
+                                updated_at = NOW()
+                            WHERE id = $1
+                            """,
+                            resolved_tx_id,
+                            resolved_base,
+                            gateway_payment_id,
+                            error_reason,
+                        )
+                        return {
+                            "action": "FAILED",
+                            "state_changed": cur_status != "FAILED",
+                            "tx_id": resolved_tx_id,
+                            "base_order_id": resolved_base,
+                            "amount_inr": tx_amount,
+                            "bin_prefix": row["bin_prefix"],
+                            "mcc": row["mcc"],
+                        }
+
+                    if canonical_status == "REFUNDED":
+                        await conn.execute(
+                            """
+                            UPDATE payment_transactions
+                            SET status = 'REFUNDED', updated_at = NOW()
+                            WHERE id = $1
+                            """,
+                            resolved_tx_id,
+                        )
+                        await conn.execute(
+                            """
+                            UPDATE duplicate_capture_alerts
+                            SET refund_status = 'REFUNDED'
+                            WHERE duplicate_tx_id = $1
+                            """,
+                            resolved_tx_id,
+                        )
+                        return {
+                            "action": "REFUNDED",
+                            "state_changed": True,
+                            "tx_id": resolved_tx_id,
+                            "base_order_id": resolved_base,
+                            "amount_inr": tx_amount,
+                            "bin_prefix": row["bin_prefix"],
+                            "mcc": row["mcc"],
+                        }
+
+        # Local RAM fallback when pg_pool is not configured
+        resolved_tx_id = order_id
+        resolved_base = re.sub(r"_r\d+$", "", resolved_tx_id) or base_order_id
+        row = self._mem_txs.setdefault(
+            resolved_tx_id,
+            {
+                "id": resolved_tx_id,
+                "parent_order_id": resolved_base,
+                "selected_gateway": gateway,
+                "gateway_order_id": gateway_order_id,
+                "gateway_payment_id": gateway_payment_id,
+                "amount_inr": amount_inr,
+                "status": "PROCESSING",
+                "bin_prefix": None,
+                "mcc": "5411",
+            },
+        )
+        cur_status = row["status"]
+        if canonical_status == "SUCCESS":
+            if cur_status == "SUCCESS":
+                return {"action": "ALREADY_CAPTURED", "state_changed": False, "tx_id": resolved_tx_id, "base_order_id": resolved_base, "amount_inr": row["amount_inr"], "bin_prefix": None, "mcc": "5411"}
+            sibling = next(
+                (t for t in self._mem_txs.values() if t["parent_order_id"] == resolved_base and t["status"] == "SUCCESS" and t["id"] != resolved_tx_id),
+                None,
+            )
+            if sibling:
+                alert_id = f"dca_{uuid.uuid4().hex[:14]}"
+                row["status"] = "DUPLICATE_CAPTURE_REFUND_REQUIRED"
+                alert = {
+                    "alert_id": alert_id,
+                    "base_order_id": resolved_base,
+                    "primary_tx_id": sibling["id"],
+                    "primary_gateway": sibling["selected_gateway"],
+                    "primary_payment_id": sibling.get("gateway_payment_id"),
+                    "duplicate_tx_id": resolved_tx_id,
+                    "duplicate_gateway": gateway,
+                    "duplicate_payment_id": gateway_payment_id,
+                    "amount_inr": row["amount_inr"],
+                    "refund_status": "PENDING",
+                }
+                self._mem_duplicate_alerts[alert_id] = alert
+                return {"action": "DUPLICATE_CAPTURE_REFUND_REQUIRED", "state_changed": True, "tx_id": resolved_tx_id, "base_order_id": resolved_base, "amount_inr": row["amount_inr"], "bin_prefix": None, "mcc": "5411", "duplicate_alert": alert}
+            row["status"] = "SUCCESS"
+            row["gateway_payment_id"] = gateway_payment_id
+            return {"action": "CAPTURED", "state_changed": True, "tx_id": resolved_tx_id, "base_order_id": resolved_base, "amount_inr": row["amount_inr"], "bin_prefix": None, "mcc": "5411"}
+
+        if canonical_status == "FAILED":
+            if cur_status in ("SUCCESS", "DUPLICATE_CAPTURE_REFUND_REQUIRED", "REFUNDED"):
+                return {"action": "IGNORED_TERMINAL_STATE", "state_changed": False, "tx_id": resolved_tx_id, "base_order_id": resolved_base, "amount_inr": row["amount_inr"], "bin_prefix": None, "mcc": "5411"}
+            changed = cur_status != "FAILED"
+            row["status"] = "FAILED"
+            return {"action": "FAILED", "state_changed": changed, "tx_id": resolved_tx_id, "base_order_id": resolved_base, "amount_inr": row["amount_inr"], "bin_prefix": None, "mcc": "5411"}
+
+        row["status"] = canonical_status
+        return {"action": canonical_status, "state_changed": True, "tx_id": resolved_tx_id, "base_order_id": resolved_base, "amount_inr": row["amount_inr"], "bin_prefix": None, "mcc": "5411"}
+
+    async def update_duplicate_alert_refund_status(
+        self, alert_id: str, refund_status: str, refund_reference: str
+    ) -> None:
+        self._ensure_reconcile_mem()
+        if self.pg_pool:
+            async with self.pg_pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE duplicate_capture_alerts
+                    SET refund_status = $2, refund_reference = $3
+                    WHERE alert_id = $1
+                    """,
+                    alert_id,
+                    refund_status,
+                    refund_reference,
+                )
+            return
+        if alert_id in self._mem_duplicate_alerts:
+            self._mem_duplicate_alerts[alert_id]["refund_status"] = refund_status
+            self._mem_duplicate_alerts[alert_id]["refund_reference"] = refund_reference
+
+    async def get_reconciliation_summary(self, limit: int = 20) -> Dict[str, Any]:
+        self._ensure_reconcile_mem()
+        if self.pg_pool:
+            async with self.pg_pool.acquire() as conn:
+                evts = await conn.fetch(
+                    """
+                    SELECT event_id, gateway, event_type, order_id, base_order_id,
+                           gateway_payment_id, received_at
+                    FROM webhook_events
+                    ORDER BY received_at DESC
+                    LIMIT $1
+                    """,
+                    limit,
+                )
+                alerts = await conn.fetch(
+                    """
+                    SELECT alert_id, base_order_id, primary_tx_id, primary_gateway,
+                           duplicate_tx_id, duplicate_gateway, amount_inr,
+                           refund_status, refund_reference, created_at
+                    FROM duplicate_capture_alerts
+                    ORDER BY created_at DESC
+                    LIMIT $1
+                    """,
+                    limit,
+                )
+                return {
+                    "storage": "postgres",
+                    "recent_webhook_events": [dict(r) for r in evts],
+                    "duplicate_capture_alerts": [dict(r) for r in alerts],
+                }
+        return {
+            "storage": "memory_fallback",
+            "recent_webhook_events": list(self._mem_webhook_events.values())[-limit:],
+            "duplicate_capture_alerts": list(self._mem_duplicate_alerts.values())[-limit:],
+        }
 
     async def close(self) -> None:
         if self._sync_task:

@@ -1,4 +1,5 @@
 # Copyright (c) 2026 Rajnish Kumar. All Rights Reserved.
+import json
 import os
 from pathlib import Path
 from fastapi.responses import FileResponse
@@ -589,3 +590,80 @@ async def serve_recovery_page(token: str):
 </body>
 </html>"""
     return HTMLResponse(html)
+
+
+# --- Option 1: Signed Webhooks, Live Reconciliation & Cross-Attempt Double-Capture Guard ---
+from .webhooks import (
+    get_cashfree_webhook_secret,
+    get_razorpay_webhook_secret,
+    normalize_cashfree_event,
+    normalize_razorpay_event,
+    process_verified_webhook,
+    verify_cashfree_signature,
+    verify_razorpay_signature,
+)
+
+
+@app.post("/v1/webhooks/razorpay", tags=["Signed Webhooks & Reconciliation"])
+async def razorpay_webhook_endpoint(request: Request, bg: BackgroundTasks):
+    raw_body = await request.body()
+    signature = request.headers.get("X-Razorpay-Signature") or request.headers.get("x-razorpay-signature")
+    ok, reason = verify_razorpay_signature(raw_body, signature, get_razorpay_webhook_secret())
+    if not ok:
+        raise HTTPException(status_code=401, detail=reason)
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook body")
+
+    normalized = normalize_razorpay_event(
+        payload,
+        raw_body,
+        event_id_header=request.headers.get("X-Razorpay-Event-Id") or request.headers.get("x-razorpay-event-id"),
+    )
+    return await process_verified_webhook(
+        normalized=normalized,
+        state_store=state_store,
+        router_engine=router_engine,
+        predictive_radar=predictive_radar,
+        circuit_breaker=circuit_breaker,
+        payment_context_cls=PaymentContext,
+        background_tasks=bg,
+    )
+
+
+@app.post("/v1/webhooks/cashfree", tags=["Signed Webhooks & Reconciliation"])
+async def cashfree_webhook_endpoint(request: Request, bg: BackgroundTasks):
+    raw_body = await request.body()
+    ts = request.headers.get("x-webhook-timestamp")
+    sig = request.headers.get("x-webhook-signature")
+    ok, reason = verify_cashfree_signature(raw_body, ts, sig, get_cashfree_webhook_secret())
+    if not ok:
+        raise HTTPException(status_code=401, detail=reason)
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON webhook body")
+
+    normalized = normalize_cashfree_event(
+        payload,
+        raw_body,
+        timestamp=ts or "",
+        idem_header=request.headers.get("x-idempotency-key"),
+    )
+    return await process_verified_webhook(
+        normalized=normalized,
+        state_store=state_store,
+        router_engine=router_engine,
+        predictive_radar=predictive_radar,
+        circuit_breaker=circuit_breaker,
+        payment_context_cls=PaymentContext,
+        background_tasks=bg,
+    )
+
+
+@app.get("/v1/reconciliation/status", tags=["Signed Webhooks & Reconciliation"])
+async def reconciliation_status_endpoint(limit: int = 20):
+    return await state_store.get_reconciliation_summary(limit=min(max(limit, 1), 100))

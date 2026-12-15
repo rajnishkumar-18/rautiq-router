@@ -75,4 +75,14 @@ Built-in resilience layer in `backend/app/recovery_engine.py`, `backend/app/main
 * **Soft Decline Failover:** Verified live Razorpay soft decline triggering `RECOVERING` with an active Cashfree v3 checkout session.
 * **End-to-End Browser Flow:** Verified live checkout modal switching and 1-click `/recover/{token}` backup checkout rendering (`200 OK`) via `sdk/demo-checkout.html`.
 
+## Signed Webhooks, Live Reconciliation & Double-Capture Guard
+
+Rautiq closes the payment loop with server-to-server webhook verification so checkout state and AI routing never rely solely on browser callbacks:
+
+- **Cryptographic Verification & Replay Defense:** Raw-body HMAC-SHA256 verification for Razorpay (`POST /v1/webhooks/razorpay` via `X-Razorpay-Signature`) and Cashfree (`POST /v1/webhooks/cashfree` via `x-webhook-signature` + `x-webhook-timestamp` `?300s` replay window).
+- **Atomic Event Deduplication:** Dual-layer dedupe using Upstash Redis (`SET NX`) + PostgreSQL `webhook_events` primary-key enforcement.
+- **Cross-Attempt Double-Capture Guard:** Serializes sibling failover attempts (e.g., `ord_123` and `ord_123_r1`) using `pg_advisory_xact_lock` on `base_order_id`. If a late webhook captures a second attempt after failover already succeeded, Rautiq flags `DUPLICATE_CAPTURE_REFUND_REQUIRED`, records an alert in `duplicate_capture_alerts`, and triggers the auto-refund hook (`GET /v1/reconciliation/status`).
+- **Closed-Loop Bandit & Rust Sync:** Verified `captured` and `failed` ground-truth outcomes directly update Thompson Sampling rewards, Predictive Radar, Circuit Breaker, and the Rust (`:8080`) hot-path sidecar.
+- **Verified E2E Suite:** `python scripts/test_webhooks_e2e.py` (6/6 tests passing against live PostgreSQL ? invalid signature `401`, replay window `401`, failover capture sync, idempotent duplicate ignore, cross-attempt double-capture auto-refund queue, and failure penalty sync).
+
 ? 2026 Rajnish Kumar. All Rights Reserved ? Open for Portfolio & Technical Evaluation Only.
