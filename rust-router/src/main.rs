@@ -85,10 +85,46 @@ struct RouteResponse {
     routing_strategy: String,
     predicted_sr: f64,
     mdr_rate: f64,
+    effective_mdr_rate: f64,
+    estimated_fee_inr: f64,
+    estimated_savings_inr: f64,
     pre_failure_risk: f64,
     decision_reason: String,
     decision_latency_ms: f64,
     engine: &'static str,
+}
+
+fn method_mdr_multiplier(method: &str) -> f64 {
+    match method.trim().to_ascii_uppercase().as_str() {
+        "UPI" => 0.10,         // UPI / zero-MDR rail discount
+        "RUPAY" => 0.45,       // RuPay domestic lower MDR
+        "NETBANKING" | "NB" => 0.90,
+        "CARD" | "CREDIT_CARD" | "DEBIT_CARD" => 1.00,
+        _ => 0.85,
+    }
+}
+
+fn effective_mdr_for_context(base_mdr: f64, method: &str) -> f64 {
+    (base_mdr * method_mdr_multiplier(method)).clamp(0.0, 0.08)
+}
+
+fn ticket_cost_weight(amount: f64) -> f64 {
+    // Higher ticket size magnifies cost sensitivity while keeping success rate dominant
+    if amount >= 25000.0 {
+        4.5
+    } else if amount >= 5000.0 {
+        3.5
+    } else {
+        2.2
+    }
+}
+
+fn round4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
 }
 
 fn passes_luhn(digits: &str) -> bool {
@@ -147,8 +183,9 @@ async fn health() -> Json<Value> {
     Json(json!({
         "status": "ok",
         "service": "rautiq-rust-hotpath",
-        "version": "2.4.0",
+        "version": "2.5.0",
         "pci_guardrail": "zero_pan_enforced",
+        "cost_aware_routing": "enabled",
         "target_p99_ms": 1.0
     }))
 }
@@ -182,7 +219,7 @@ async fn sync_gateway_state(
         entry.circuit_open = open;
     }
     if let Some(mdr) = payload.mdr_rate {
-        entry.mdr_rate = mdr;
+        entry.mdr_rate = mdr.clamp(0.0, 0.10);
     }
 
     (
@@ -192,7 +229,8 @@ async fn sync_gateway_state(
             "gateway": payload.gateway,
             "prior_sr": entry.prior_sr,
             "pre_failure_risk": entry.pre_failure_risk,
-            "circuit_open": entry.circuit_open
+            "circuit_open": entry.circuit_open,
+            "mdr_rate": entry.mdr_rate
         })),
     )
 }
@@ -238,13 +276,19 @@ async fn route_payment(
 
         if is_micro {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let eff_mdr = 0.0015;
+            let fee_inr = round2(ctx.amount.max(0.0) * eff_mdr);
+            let savings_inr = round2((ctx.amount.max(0.0) * 0.02 - fee_inr).max(0.0));
             let resp = RouteResponse {
                 transaction_id: ctx.transaction_id,
                 selected_gateway: "ai_micro_rail".to_string(),
                 fallback_gateways: vec!["hdfc_direct".to_string(), "cashfree".to_string()],
                 routing_strategy: "AI_MICROTRANSACTION_BATCH_RAIL".to_string(),
                 predicted_sr: 0.996,
-                mdr_rate: 0.0015,
+                mdr_rate: eff_mdr,
+                effective_mdr_rate: eff_mdr,
+                estimated_fee_inr: fee_inr,
+                estimated_savings_inr: savings_inr,
                 pre_failure_risk: 0.0,
                 decision_reason:
                     "Rust hot path routed AI agent microtransaction to 0.15% metered rail."
@@ -260,13 +304,19 @@ async fn route_payment(
             let fiat_all_in = 0.029 + (ctx.fx_spread_bps / 10000.0);
             if 0.0040 < fiat_all_in {
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let eff_mdr = 0.0040;
+                let fee_inr = round2(ctx.amount.max(0.0) * eff_mdr);
+                let savings_inr = round2((ctx.amount.max(0.0) * fiat_all_in - fee_inr).max(0.0));
                 let resp = RouteResponse {
                     transaction_id: ctx.transaction_id,
                     selected_gateway: "usdc_rail".to_string(),
                     fallback_gateways: vec!["razorpay".to_string()],
                     routing_strategy: "USDC_STABLECOIN_CROSS_BORDER".to_string(),
                     predicted_sr: 0.992,
-                    mdr_rate: 0.0040,
+                    mdr_rate: eff_mdr,
+                    effective_mdr_rate: eff_mdr,
+                    estimated_fee_inr: fee_inr,
+                    estimated_savings_inr: savings_inr,
                     pre_failure_risk: 0.0,
                     decision_reason: format!(
                         "Rust hot path bypassed {:.2}% Fiat+FX for 0.40% T+0 USDC rail.",
@@ -280,10 +330,12 @@ async fn route_payment(
         }
     }
 
-    // 3. Sub-millisecond Thompson-perturbed Utility + Predictive Risk + High-Value GMV Shield
+    // 3. Multi-Objective Cost-Aware + Thompson-Perturbed Utility + High-Value GMV Shield
     let gws = state.gateways.read().unwrap();
     let mut rng = rand::thread_rng();
-    let mut scored: Vec<(String, f64, &GatewayProfile)> = gws
+    let c_weight = ticket_cost_weight(ctx.amount);
+
+    let mut scored: Vec<(String, f64, f64, &GatewayProfile)> = gws
         .iter()
         .filter(|(name, _)| match &ctx.allowed_gateways {
             Some(allowed) if !allowed.is_empty() => {
@@ -300,38 +352,44 @@ async fn route_payment(
                 } else {
                     0.0
                 };
-            let bin_bonus = if ctx.card_bin.is_some() && ctx.payment_method == "CARD" {
+            let bin_bonus = if ctx.card_bin.is_some() && ctx.payment_method.eq_ignore_ascii_case("CARD") {
                 0.01
             } else {
                 0.0
             };
-            let ts_jitter: f64 = rng.gen_range(-0.025..0.025);
+            let eff_mdr = effective_mdr_for_context(prof.mdr_rate, &ctx.payment_method);
+            let ts_jitter: f64 = rng.gen_range(-0.008..0.008);
             let utility = (prof.prior_sr + bank_affinity + bin_bonus + ts_jitter)
-                - (2.5 * prof.mdr_rate)
+                - (c_weight * eff_mdr)
                 - (0.90 * prof.pre_failure_risk);
-            (name.clone(), utility, prof)
+            (name.clone(), utility, eff_mdr, prof)
         })
         .collect();
 
     scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    let (chosen, _, chosen_prof) = scored.first().cloned().unwrap_or_else(|| {
-        ctx.allowed_gateways
-            .as_ref()
-            .and_then(|v| v.first())
-            .and_then(|name| gws.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)))
-            .map(|(k, p)| (k.clone(), 0.0, p))
-            .unwrap_or_else(|| {
-                let fallback_prof = gws.get("razorpay").unwrap();
-                ("razorpay".to_string(), 0.0, fallback_prof)
-            })
+    // Compute highest-cost eligible gateway for exact INR savings vs most expensive eligible rail
+    let max_eff_mdr = scored
+        .iter()
+        .map(|(_, _, mdr, _)| *mdr)
+        .fold(0.0_f64, f64::max);
+
+    let (chosen, _, chosen_eff_mdr, chosen_prof) = scored.first().cloned().unwrap_or_else(|| {
+        let fallback_prof = gws.get("razorpay").unwrap();
+        let eff = effective_mdr_for_context(fallback_prof.mdr_rate, &ctx.payment_method);
+        ("razorpay".to_string(), 0.0, eff, fallback_prof)
     });
 
     let fallbacks: Vec<String> = scored
         .iter()
         .skip(1)
-        .map(|(name, _, _)| name.clone())
+        .map(|(name, _, _, _)| name.clone())
         .collect();
+
+    let amt = ctx.amount.max(0.0);
+    let fee_inr = round2(amt * chosen_eff_mdr);
+    let max_fee_inr = round2(amt * max_eff_mdr.max(chosen_eff_mdr));
+    let savings_inr = round2((max_fee_inr - fee_inr).max(0.0));
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let resp = RouteResponse {
@@ -339,17 +397,22 @@ async fn route_payment(
         selected_gateway: chosen.clone(),
         fallback_gateways: fallbacks,
         routing_strategy: if ctx.amount >= 5000.0 {
-            "HIGH_VALUE_GMV_SHIELD".to_string()
+            "COST_AWARE_HIGH_VALUE_GMV_SHIELD".to_string()
         } else {
-            "THOMPSON_SAMPLING_OPTIMIZED".to_string()
+            "COST_AWARE_THOMPSON_SAMPLING".to_string()
         },
-        predicted_sr: chosen_prof.prior_sr,
-        mdr_rate: chosen_prof.mdr_rate,
-        pre_failure_risk: chosen_prof.pre_failure_risk,
+        predicted_sr: round4(chosen_prof.prior_sr),
+        mdr_rate: round4(chosen_prof.mdr_rate),
+        effective_mdr_rate: round4(chosen_eff_mdr),
+        estimated_fee_inr: fee_inr,
+        estimated_savings_inr: savings_inr,
+        pre_failure_risk: round4(chosen_prof.pre_failure_risk),
         decision_reason: format!(
-            "Rust hot path selected {} (MDR {:.2}%, risk {:.2}) in {:.3}ms.",
+            "Rust cost-aware router picked {} (eff MDR {:.2}%, est fee ?{:.2}, saved ?{:.2}, risk {:.2}) in {:.3}ms.",
             chosen,
-            chosen_prof.mdr_rate * 100.0,
+            chosen_eff_mdr * 100.0,
+            fee_inr,
+            savings_inr,
             chosen_prof.pre_failure_risk,
             elapsed_ms
         ),

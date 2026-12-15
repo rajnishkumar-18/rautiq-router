@@ -85,4 +85,12 @@ Rautiq closes the payment loop with server-to-server webhook verification so che
 - **Closed-Loop Bandit & Rust Sync:** Verified `captured` and `failed` ground-truth outcomes directly update Thompson Sampling rewards, Predictive Radar, Circuit Breaker, and the Rust (`:8080`) hot-path sidecar.
 - **Verified E2E Suite:** `python scripts/test_webhooks_e2e.py` (6/6 tests passing against live PostgreSQL ? invalid signature `401`, replay window `401`, failover capture sync, idempotent duplicate ignore, cross-attempt double-capture auto-refund queue, and failure penalty sync).
 
+## MDR & Cost-Aware Multi-Objective Routing
+
+Rautiq's Rust Axum hot-path router (`rust-router/src/main.rs`) balances success rate, failure risk, and payment-rail cost in sub-millisecond decisions:
+
+- **Payment-Method & Ticket-Size Scoring:** Adjusts effective MDR by rail (`UPI`, `RUPAY`, `CARD`, `NETBANKING`) and scales cost sensitivity with transaction ticket size while protecting high-value GMV against elevated gateway risk.
+- **Fee & Savings Telemetry:** Returns `effective_mdr_rate`, `estimated_fee_inr`, and `estimated_savings_inr` (`~0.15ms` hot-path decision latency) via `rust_client.py` and `/v1/route`.
+- **Verified E2E Suite:** `python scripts/test_cost_routing_e2e.py` (3/3 tests passing).
+
 ? 2026 Rajnish Kumar. All Rights Reserved ? Open for Portfolio & Technical Evaluation Only.

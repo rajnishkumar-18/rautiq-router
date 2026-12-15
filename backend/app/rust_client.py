@@ -11,15 +11,22 @@ async def get_rust_gateway_order(
     amount_inr: float,
     bin_prefix: str = "411111",
     allowed_gateways: Optional[List[str]] = None,
+    payment_method: Optional[str] = None,
+    issuer_bank: str = "UNKNOWN",
 ) -> Tuple[List[str], Dict]:
-    """Rust sidecar se sub-ms gateway order leta hai; fail hone par Fail-Open default deta hai."""
+    """Rust sidecar se sub-ms cost-aware gateway order leta hai; fail hone par Fail-Open default deta hai."""
     defaults = allowed_gateways or ["razorpay", "cashfree"]
+    resolved_method = (
+        payment_method.strip().upper()
+        if payment_method
+        else ("CARD" if bin_prefix else "UPI")
+    )
     payload = {
         "transaction_id": order_id,
         "amount": float(amount_inr),
         "currency": "INR",
-        "payment_method": "CARD" if bin_prefix else "UPI",
-        "issuer_bank": "UNKNOWN",
+        "payment_method": resolved_method,
+        "issuer_bank": issuer_bank or "UNKNOWN",
         "card_bin": bin_prefix,
         "allowed_gateways": defaults,
     }
@@ -42,6 +49,9 @@ async def get_rust_gateway_order(
                     "routing_engine": data.get("engine", "rust-axum-hotpath"),
                     "routing_latency_ms": data.get("decision_latency_ms"),
                     "routing_strategy": data.get("routing_strategy"),
+                    "effective_mdr_rate": data.get("effective_mdr_rate"),
+                    "estimated_fee_inr": data.get("estimated_fee_inr"),
+                    "estimated_savings_inr": data.get("estimated_savings_inr"),
                 }
     except Exception:
         pass
@@ -51,6 +61,9 @@ async def get_rust_gateway_order(
         "routing_engine": "python-failopen-fallback",
         "routing_latency_ms": None,
         "routing_strategy": "FAIL_OPEN_DEFAULT",
+        "effective_mdr_rate": None,
+        "estimated_fee_inr": None,
+        "estimated_savings_inr": 0.0,
     }
 
 
