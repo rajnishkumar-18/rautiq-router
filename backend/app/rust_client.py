@@ -13,6 +13,8 @@ async def get_rust_gateway_order(
     allowed_gateways: Optional[List[str]] = None,
     payment_method: Optional[str] = None,
     issuer_bank: str = "UNKNOWN",
+    blocked_gateways: Optional[List[str]] = None,
+    preferred_gateways: Optional[List[str]] = None,
 ) -> Tuple[List[str], Dict]:
     """Rust sidecar se sub-ms cost-aware gateway order leta hai; fail hone par Fail-Open default deta hai."""
     defaults = allowed_gateways or ["razorpay", "cashfree"]
@@ -29,6 +31,8 @@ async def get_rust_gateway_order(
         "issuer_bank": issuer_bank or "UNKNOWN",
         "card_bin": bin_prefix,
         "allowed_gateways": defaults,
+        "blocked_gateways": blocked_gateways or [],
+        "preferred_gateways": preferred_gateways or [],
     }
     try:
         async with httpx.AsyncClient(timeout=0.15) as client:

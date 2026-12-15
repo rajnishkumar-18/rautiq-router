@@ -667,3 +667,48 @@ async def cashfree_webhook_endpoint(request: Request, bg: BackgroundTasks):
 @app.get("/v1/reconciliation/status", tags=["Signed Webhooks & Reconciliation"])
 async def reconciliation_status_endpoint(limit: int = 20):
     return await state_store.get_reconciliation_summary(limit=min(max(limit, 1), 100))
+
+
+# --- Option 3: Dynamic Merchant Rule Engine (Hot-Reload) ---
+from .rule_engine import DynamicRuleUpsertRequest, HotReloadRuleEngine
+
+rule_engine = HotReloadRuleEngine(policy_store)
+
+
+@app.get("/v1/rules", tags=["Dynamic Merchant Rule Engine"])
+async def list_dynamic_rules():
+    return {
+        "rule_version": rule_engine.version,
+        "last_reloaded_at": rule_engine.last_reloaded_at,
+        "rules": rule_engine.list_rules(),
+    }
+
+
+@app.post("/v1/rules", tags=["Dynamic Merchant Rule Engine"])
+async def upsert_dynamic_rule(req: DynamicRuleUpsertRequest):
+    r_client = getattr(state_store, "redis_client", None)
+    created = await rule_engine.upsert_rule(req, MerchantPolicyRule, redis_client=r_client)
+    return {
+        "status": "hot_reloaded",
+        "rule_version": rule_engine.version,
+        "rule": created,
+    }
+
+
+@app.post("/v1/rules/reload", tags=["Dynamic Merchant Rule Engine"])
+async def reload_dynamic_rules():
+    r_client = getattr(state_store, "redis_client", None)
+    return await rule_engine.reload_from_redis(MerchantPolicyRule, redis_client=r_client)
+
+
+@app.delete("/v1/rules/{rule_id}", tags=["Dynamic Merchant Rule Engine"])
+async def delete_dynamic_rule(rule_id: str):
+    r_client = getattr(state_store, "redis_client", None)
+    removed = await rule_engine.delete_rule(rule_id, redis_client=r_client)
+    if not removed:
+        raise HTTPException(status_code=404, detail=f"Rule '{rule_id}' not found")
+    return {
+        "status": "deleted_and_reloaded",
+        "rule_id": rule_id,
+        "rule_version": rule_engine.version,
+    }

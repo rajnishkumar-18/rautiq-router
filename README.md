@@ -93,4 +93,13 @@ Rautiq's Rust Axum hot-path router (`rust-router/src/main.rs`) balances success 
 - **Fee & Savings Telemetry:** Returns `effective_mdr_rate`, `estimated_fee_inr`, and `estimated_savings_inr` (`~0.15ms` hot-path decision latency) via `rust_client.py` and `/v1/route`.
 - **Verified E2E Suite:** `python scripts/test_cost_routing_e2e.py` (3/3 tests passing).
 
+## Dynamic Merchant Rule Engine (Hot-Reload)
+
+Rautiq supports zero-downtime routing policy changes synced across FastAPI, Redis, and the Rust hot-path sidecar:
+
+- **Hot-Reload Rule APIs:** `GET /v1/rules`, `POST /v1/rules`, `POST /v1/rules/reload`, and `DELETE /v1/rules/{rule_id}` with versioned snapshots persisted in Redis (`rautiq:rules:snapshot:v1`).
+- **Rich Match Predicates:** Supports `BLOCK_GATEWAY` and `PREFER_GATEWAY` actions filtered by `min_amount`, `max_amount`, `max_mdr`, `payment_method`, `issuer_bank`, `bin_prefix`, and `priority`.
+- **Rust Hot-Path Enforcement:** Syncs active rule updates live to `POST /v1/sync-rules` on `:8080` so sub-millisecond routing decisions (`~0.79ms`) reflect policy changes immediately without restarts.
+- **Verified E2E Suite:** `python scripts/test_rule_engine_e2e.py` (5/5 tests passing with live Redis hot-reload and Rust enforcement).
+
 ? 2026 Rajnish Kumar. All Rights Reserved ? Open for Portfolio & Technical Evaluation Only.

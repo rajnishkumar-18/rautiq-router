@@ -24,8 +24,19 @@ struct GatewayProfile {
     circuit_open: bool,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DynamicRulesState {
+    #[serde(default)]
+    version: u64,
+    #[serde(default)]
+    blocked_gateways: Vec<String>,
+    #[serde(default)]
+    preferred_gateways: Vec<String>,
+}
+
 struct AppState {
     gateways: RwLock<HashMap<String, GatewayProfile>>,
+    rules: RwLock<DynamicRulesState>,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +61,10 @@ struct PaymentContext {
     fx_spread_bps: f64,
     #[serde(default)]
     allowed_gateways: Option<Vec<String>>,
+    #[serde(default)]
+    blocked_gateways: Vec<String>,
+    #[serde(default)]
+    preferred_gateways: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -235,6 +250,33 @@ async fn sync_gateway_state(
     )
 }
 
+async fn sync_rules(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<DynamicRulesState>,
+) -> impl IntoResponse {
+    let mut rules = state.rules.write().unwrap();
+    rules.version = payload.version;
+    rules.blocked_gateways = payload
+        .blocked_gateways
+        .into_iter()
+        .map(|g| g.to_ascii_lowercase())
+        .collect();
+    rules.preferred_gateways = payload
+        .preferred_gateways
+        .into_iter()
+        .map(|g| g.to_ascii_lowercase())
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "rules_synced",
+            "version": rules.version,
+            "blocked_gateways": rules.blocked_gateways,
+            "preferred_gateways": rules.preferred_gateways
+        })),
+    )
+}
+
 async fn route_payment(
     State(state): State<Arc<AppState>>,
     Json(raw_payload): Json<Value>,
@@ -332,6 +374,17 @@ async fn route_payment(
 
     // 3. Multi-Objective Cost-Aware + Thompson-Perturbed Utility + High-Value GMV Shield
     let gws = state.gateways.read().unwrap();
+    let rules_snap = state.rules.read().unwrap().clone();
+    let active_blocked: Vec<String> = if !ctx.blocked_gateways.is_empty() {
+        ctx.blocked_gateways.iter().map(|s| s.to_ascii_lowercase()).collect()
+    } else {
+        rules_snap.blocked_gateways.clone()
+    };
+    let active_preferred: Vec<String> = if !ctx.preferred_gateways.is_empty() {
+        ctx.preferred_gateways.iter().map(|s| s.to_ascii_lowercase()).collect()
+    } else {
+        rules_snap.preferred_gateways.clone()
+    };
     let mut rng = rand::thread_rng();
     let c_weight = ticket_cost_weight(ctx.amount);
 
@@ -359,9 +412,20 @@ async fn route_payment(
             };
             let eff_mdr = effective_mdr_for_context(prof.mdr_rate, &ctx.payment_method);
             let ts_jitter: f64 = rng.gen_range(-0.008..0.008);
-            let utility = (prof.prior_sr + bank_affinity + bin_bonus + ts_jitter)
+            let rule_boost = if active_preferred.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+                0.25
+            } else {
+                0.0
+            };
+            let rule_penalty = if active_blocked.iter().any(|b| b.eq_ignore_ascii_case(name)) {
+                1.50
+            } else {
+                0.0
+            };
+            let utility = (prof.prior_sr + bank_affinity + bin_bonus + rule_boost + ts_jitter)
                 - (c_weight * eff_mdr)
-                - (0.90 * prof.pre_failure_risk);
+                - (0.90 * prof.pre_failure_risk)
+                - rule_penalty;
             (name.clone(), utility, eff_mdr, prof)
         })
         .collect();
@@ -465,12 +529,14 @@ async fn main() {
 
     let state = Arc::new(AppState {
         gateways: RwLock::new(initial),
+        rules: RwLock::new(DynamicRulesState::default()),
     });
 
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/state", get(get_gateway_state))
         .route("/v1/sync-state", post(sync_gateway_state))
+        .route("/v1/sync-rules", post(sync_rules))
         .route("/v1/route", post(route_payment))
         .with_state(state);
 
