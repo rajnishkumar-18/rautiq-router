@@ -1,3 +1,6 @@
+# Copyright (c) 2026 Rajnish Kumar (Rautiq Pay). All Rights Reserved.
+# Unauthorized copying, redistribution, or commercial use is subject to the LICENSE file in the repository root.
+
 ﻿# locustfile_guardroute.py
 
 import random

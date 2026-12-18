@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Rajnish Kumar (Rautiq Pay). All Rights Reserved.
+// Unauthorized copying, redistribution, or commercial use is subject to the LICENSE file in the repository root.
+
 // src/state_machine.rs
 
 use dashmap::mapref::entry::Entry;

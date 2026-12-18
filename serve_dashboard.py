@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (c) 2026 Rajnish Kumar (Rautiq Pay). All Rights Reserved.
+# Unauthorized copying, redistribution, or commercial use is subject to the LICENSE file in the repository root.
+
 """Lightweight local server + CORS-free reverse proxy for Rautiq Pay Ops Dashboard."""
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
