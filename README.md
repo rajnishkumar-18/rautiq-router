@@ -36,6 +36,7 @@ flowchart LR
     Verifier -->|HTTP 200 Verified| Router
 
     Metrics --> Dash[Real-Time Ops Dashboard :8090]
+    Metrics --> Prom[Prometheus :9090] --> Graf[Grafana :3000]
 ```
 
 ## Core Engineering Highlights
@@ -68,6 +69,11 @@ python serve_dashboard.py
 # Open [http://127.0.0.1:8090](http://127.0.0.1:8090) in your browser
 ```
 
+### Optional: Production Stack (Docker Compose)
+```bash
+docker compose up --build -d
+```
+
 ---
 
 ## Key API Endpoints
@@ -81,3 +87,11 @@ python serve_dashboard.py
 | `GET` | `/v1/ai/active-rules` | Inspect live hot-path rule version & gateways |
 | `GET` | `/v1/state` | Inspect registered gateway profiles |
 | `GET` | `/metrics` | Prometheus text exposition telemetry |
+
+---
+
+## License & Copyright
+
+Copyright (c) 2026 **Rajnish Kumar (Rautiq Pay)**. All Rights Reserved.
+
+Unauthorized copying, redistribution, or commercial use of this repository or any of its source files is strictly governed by the terms in the [LICENSE](./LICENSE) file in the repository root.
