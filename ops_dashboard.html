@@ -1,0 +1,643 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rautiq Pay — Real-Time Ops Control Panel</title>
+  <style>
+    :root {
+      --bg: #080c14;
+      --surface: #111827;
+      --surface-2: #161f32;
+      --border: #243047;
+      --text: #e5edf7;
+      --muted: #8b9bb4;
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.12);
+      --red: #f43f5e;
+      --red-bg: rgba(244, 63, 94, 0.12);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.12);
+      --cyan: #38bdf8;
+      --cyan-bg: rgba(56, 189, 248, 0.12);
+      --purple: #a78bfa;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding: 20px;
+    }
+
+    .container { max-width: 1360px; margin: 0 auto; }
+
+    /* Top Bar */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 16px 20px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      margin-bottom: 18px;
+    }
+
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: linear-gradient(135deg, #0ea5e9, #10b981);
+      display: grid; place-items: center;
+      font-weight: 800; color: #041019; font-size: 18px;
+    }
+    .brand h1 { font-size: 18px; font-weight: 700; letter-spacing: 0.3px; }
+    .brand p { font-size: 12px; color: var(--muted); }
+
+    .status-group { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 6px 12px; border-radius: 999px;
+      font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface-2);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+    .pill.online { color: var(--green); border-color: rgba(16,185,129,0.35); background: var(--green-bg); }
+    .pill.online .dot { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .pill.offline { color: var(--red); border-color: rgba(244,63,94,0.35); background: var(--red-bg); }
+    .pill.offline .dot { background: var(--red); }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+
+    .kpi-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      position: relative;
+      overflow: hidden;
+    }
+    .kpi-card.highlight {
+      border-color: rgba(16, 185, 129, 0.45);
+      background: linear-gradient(180deg, rgba(16, 185, 129, 0.08), var(--surface));
+    }
+    .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); margin-bottom: 8px; }
+    .kpi-value { font-size: 28px; font-weight: 800; font-variant-numeric: tabular-nums; }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .text-green { color: var(--green); }
+    .text-red { color: var(--red); }
+    .text-amber { color: var(--amber); }
+    .text-cyan { color: var(--cyan); }
+    .text-purple { color: var(--purple); }
+
+    /* Secondary Metrics Strip */
+    .strip {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .mini-stat {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 14px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+    }
+    .mini-stat span:first-child { color: var(--muted); }
+    .mini-stat span:last-child { font-weight: 700; font-family: ui-monospace, monospace; }
+
+    /* Action Control Deck */
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+      margin-bottom: 18px;
+    }
+    .panel-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+    .panel-title { font-size: 14px; font-weight: 700; letter-spacing: 0.3px; }
+    .panel-badge {
+      font-size: 11px; color: var(--cyan); background: var(--cyan-bg);
+      padding: 3px 9px; border-radius: 6px; font-family: ui-monospace, monospace;
+    }
+
+    .btn-row { display: flex; flex-wrap: wrap; gap: 10px; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      background: var(--surface-2);
+      transition: transform 0.08s ease, border-color 0.15s ease, background 0.15s ease;
+    }
+    button:hover { border-color: var(--cyan); background: #1d2940; }
+    button:active { transform: translateY(1px); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .btn-green { background: var(--green-bg); border-color: rgba(16,185,129,0.45); color: var(--green); }
+    .btn-green:hover { background: rgba(16,185,129,0.22); border-color: var(--green); }
+    .btn-red { background: var(--red-bg); border-color: rgba(244,63,94,0.45); color: var(--red); }
+    .btn-red:hover { background: rgba(244,63,94,0.22); border-color: var(--red); }
+    .btn-amber { background: var(--amber-bg); border-color: rgba(245,158,11,0.45); color: var(--amber); }
+    .btn-amber:hover { background: rgba(245,158,11,0.22); border-color: var(--amber); }
+    .btn-cyan { background: var(--cyan-bg); border-color: rgba(56,189,248,0.45); color: var(--cyan); }
+    .btn-cyan:hover { background: rgba(56,189,248,0.22); border-color: var(--cyan); }
+
+    /* Main Split Grid */
+    .split {
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 18px;
+      margin-bottom: 18px;
+    }
+    @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
+
+    .tag {
+      display: inline-block;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      font-family: ui-monospace, monospace;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      margin-right: 6px;
+    }
+    .tag.gw { color: var(--green); border-color: rgba(16,185,129,0.4); background: var(--green-bg); }
+
+    /* Rules & Gateways Cards */
+    .rule-card, .gw-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      margin-bottom: 10px;
+    }
+    .rule-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .rule-code { font-weight: 700; color: var(--cyan); font-family: ui-monospace, monospace; font-size: 13px; }
+    .meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+      gap: 6px 12px;
+      font-size: 12px;
+    }
+    .meta-k { color: var(--muted); font-size: 11px; }
+    .meta-v { font-family: ui-monospace, monospace; font-weight: 600; word-break: break-all; }
+
+    .empty-state {
+      padding: 24px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 13px;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+    }
+
+    /* Event Log */
+    .log-box {
+      background: #05080f;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      max-height: 290px;
+      overflow-y: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    .log-entry {
+      padding: 8px 10px;
+      border-bottom: 1px solid rgba(36, 48, 71, 0.5);
+    }
+    .log-entry:last-child { border-bottom: none; }
+    .log-head { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 4px; }
+    .log-body {
+      color: #b7c6db;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-size: 11px;
+      margin-top: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Top Header -->
+    <div class="topbar">
+      <div class="brand">
+        <div class="logo">R</div>
+        <div>
+          <h1>Rautiq Pay — Real-Time Ops Control Panel</h1>
+          <p>Rust Hot-Path Telemetry • Proof-Carrying AI Rules • Instant Rollback</p>
+        </div>
+      </div>
+      <div class="status-group">
+        <span id="connPill" class="pill offline"><span class="dot"></span><span id="connText">CONNECTING...</span></span>
+        <span id="latencyPill" class="pill">Poll: -- ms</span>
+        <button id="togglePollBtn" onclick="togglePolling()">Pause Auto-Poll (1s)</button>
+      </div>
+    </div>
+
+    <!-- Primary KPI Cards -->
+    <div class="kpi-grid">
+      <div class="kpi-card highlight">
+        <div class="kpi-label">Estimated Savings (INR)</div>
+        <div id="kpiSavings" class="kpi-value text-green">₹0</div>
+        <div class="kpi-sub">guardroute_estimated_savings_inr_total</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Total Routed Requests</div>
+        <div id="kpiRoutes" class="kpi-value text-cyan">0</div>
+        <div class="kpi-sub">guardroute_route_requests_total</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Double-Captures Blocked</div>
+        <div id="kpiDoubleCap" class="kpi-value text-amber">0</div>
+        <div class="kpi-sub">guardroute_double_captures_blocked_total</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">PCI Violations Blocked</div>
+        <div id="kpiPci" class="kpi-value text-red">0</div>
+        <div class="kpi-sub">guardroute_pci_violations_blocked_total</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">AI Rules Hot-Reloaded</div>
+        <div id="kpiHotReload" class="kpi-value text-green">0</div>
+        <div class="kpi-sub">guardroute_ai_rules_hot_reloaded_total</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Unsafe AI Rules Blocked</div>
+        <div id="kpiRejected" class="kpi-value text-red">0</div>
+        <div class="kpi-sub">guardroute_ai_rules_rejected_total</div>
+      </div>
+    </div>
+
+    <!-- Secondary Counters -->
+    <div class="strip">
+      <div class="mini-stat"><span>AI Rules Rolled Back</span><span id="kpiRollback" class="text-amber">0</span></div>
+      <div class="mini-stat"><span>Idempotent Replays</span><span id="kpiIdempotent" class="text-cyan">0</span></div>
+      <div class="mini-stat"><span>Shadow Evaluations</span><span id="kpiShadowEval" class="text-purple">0</span></div>
+      <div class="mini-stat"><span>Shadow Promos Blocked</span><span id="kpiShadowBlock" class="text-red">0</span></div>
+    </div>
+
+    <!-- Live Demo Control Deck -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title">Live Demo & AI Control Deck</div>
+        <span class="panel-badge">Target: 127.0.0.1:8080</span>
+      </div>
+      <div class="btn-row">
+        <button class="btn-cyan" onclick="sendRoutePing()">Simulate Route Request (/v1/route)</button>
+        <button class="btn-cyan" onclick="sendOrchestrateTx()">Execute Payment (/v1/orchestrate/execute)</button>
+        <button class="btn-red" onclick="injectUnsafeRule()">Test Unsafe AI Rule (Guardrail Block)</button>
+        <button class="btn-green" onclick="applyValidRule()">Apply Valid AI Rule (Hot-Reload)</button>
+        <button class="btn-amber" onclick="rollbackRule('GATEWAY_TIMEOUT')">One-Click AI Rollback</button>
+      </div>
+    </div>
+
+    <!-- Split View: Active Rules & Gateway State -->
+    <div class="split">
+      <div class="panel" style="margin-bottom:0;">
+        <div class="panel-header">
+          <div class="panel-title">Active Hot-Path AI Rules (/v1/ai/active-rules)</div>
+          <span id="rulesVersion" class="panel-badge">Version: 0</span>
+        </div>
+        <div id="preferredGwRow" style="margin-bottom: 12px; font-size: 12px; color: var(--muted);">
+          Preferred Gateways: <span class="tag">None</span>
+        </div>
+        <div id="activeRulesList">
+          <div class="empty-state">No active AI routing rules loaded yet.</div>
+        </div>
+      </div>
+
+      <div class="panel" style="margin-bottom:0;">
+        <div class="panel-header">
+          <div class="panel-title">Live Gateway State (/v1/state)</div>
+          <span id="gwCount" class="panel-badge">0 Gateways</span>
+        </div>
+        <div id="gatewayStateList">
+          <div class="empty-state">Waiting for gateway state telemetry...</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Live Event Audit Log -->
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title">Live Execution & Guardrail Audit Stream</div>
+        <button style="padding: 4px 10px; font-size: 11px;" onclick="clearLogs()">Clear Log</button>
+      </div>
+      <div id="auditLog" class="log-box">
+        <div class="empty-state" style="border:none; padding: 14px;">
+          Click any control button above to watch Rust guardrails, hot-reloads, and rollbacks in real time.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Uses local proxy when served by serve_dashboard.py (zero CORS issues)
+    const API_BASE = window.location.protocol === "file:" ? "http://127.0.0.1:8080" : "/proxy";
+    let autoPoll = true;
+    let pollInFlight = false;
+    let hasLogs = false;
+
+    function escapeHtml(str) {
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function parsePrometheus(rawText) {
+      const out = {};
+      const rx = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([-+]?[0-9]*\.?[0-9]+(?:[eE][-+]?[0-9]+)?)$/;
+      for (const rawLine of rawText.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const m = line.match(rx);
+        if (m) {
+          out[m[1]] = (out[m[1]] || 0) + parseFloat(m[2]);
+        }
+      }
+      return out;
+    }
+
+    function fmtNum(n) {
+      const val = Number(n || 0);
+      return Number.isInteger(val) ? val.toLocaleString("en-IN") : val.toLocaleString("en-IN", { maximumFractionDigits: 2 });
+    }
+
+    function fmtINR(n) {
+      return "₹" + fmtNum(n);
+    }
+
+    function addLog(title, status, latencyMs, payloadObj, tone) {
+      const box = document.getElementById("auditLog");
+      if (!hasLogs) {
+        box.innerHTML = "";
+        hasLogs = true;
+      }
+      const colorClass = tone === "green" ? "text-green" : tone === "red" ? "text-red" : tone === "amber" ? "text-amber" : "text-cyan";
+      const ts = new Date().toLocaleTimeString();
+      const bodyStr = typeof payloadObj === "string" ? payloadObj : JSON.stringify(payloadObj, null, 2);
+
+      const div = document.createElement("div");
+      div.className = "log-entry";
+      div.innerHTML = `
+        <div class="log-head">
+          <span class="${colorClass}"><strong>[${escapeHtml(ts)}] ${escapeHtml(title)}</strong></span>
+          <span style="color: var(--muted);">HTTP ${escapeHtml(status)} • ${Number(latencyMs).toFixed(2)} ms</span>
+        </div>
+        <div class="log-body">${escapeHtml(bodyStr)}</div>
+      `;
+      box.prepend(div);
+    }
+
+    function clearLogs() {
+      hasLogs = false;
+      document.getElementById("auditLog").innerHTML = `<div class="empty-state" style="border:none; padding: 14px;">Log cleared.</div>`;
+    }
+
+    function togglePolling() {
+      autoPoll = !autoPoll;
+      document.getElementById("togglePollBtn").textContent = autoPoll ? "Pause Auto-Poll (1s)" : "Resume Auto-Poll (1s)";
+      if (autoPoll) pollAll();
+    }
+
+    function setConn(isOnline, latencyMs) {
+      const pill = document.getElementById("connPill");
+      const text = document.getElementById("connText");
+      pill.className = isOnline ? "pill online" : "pill offline";
+      text.textContent = isOnline ? "RUST ENGINE ONLINE" : "ENGINE OFFLINE";
+      document.getElementById("latencyPill").textContent = isOnline ? `Poll: ${latencyMs.toFixed(1)} ms` : "Poll: -- ms";
+    }
+
+    function renderMetrics(m) {
+      document.getElementById("kpiSavings").textContent = fmtINR(m.guardroute_estimated_savings_inr_total);
+      document.getElementById("kpiRoutes").textContent = fmtNum(m.guardroute_route_requests_total);
+      document.getElementById("kpiDoubleCap").textContent = fmtNum(m.guardroute_double_captures_blocked_total);
+      document.getElementById("kpiPci").textContent = fmtNum(m.guardroute_pci_violations_blocked_total);
+      document.getElementById("kpiHotReload").textContent = fmtNum(m.guardroute_ai_rules_hot_reloaded_total);
+      document.getElementById("kpiRejected").textContent = fmtNum(m.guardroute_ai_rules_rejected_total);
+      document.getElementById("kpiRollback").textContent = fmtNum(m.guardroute_ai_rules_rolled_back_total);
+      document.getElementById("kpiIdempotent").textContent = fmtNum(m.guardroute_idempotent_replays_total);
+      document.getElementById("kpiShadowEval").textContent = fmtNum(m.guardroute_shadow_evaluations_total);
+      document.getElementById("kpiShadowBlock").textContent = fmtNum(m.guardroute_shadow_promotions_blocked_total);
+    }
+
+    function renderActiveRules(data) {
+      document.getElementById("rulesVersion").textContent = `Version: ${data.version ?? 0}`;
+      const prefs = Array.isArray(data.preferred_gateways) ? data.preferred_gateways : [];
+      document.getElementById("preferredGwRow").innerHTML =
+        `Preferred Gateways: ` +
+        (prefs.length ? prefs.map(g => `<span class="tag gw">${escapeHtml(g)}</span>`).join("") : `<span class="tag">None</span>`);
+
+      const rulesObj = data.active_rules_by_code || {};
+      const entries = Object.entries(rulesObj);
+      const container = document.getElementById("activeRulesList");
+
+      if (!entries.length) {
+        container.innerHTML = `<div class="empty-state">No active AI routing rules loaded. Click <strong>Apply Valid AI Rule</strong> to hot-reload one.</div>`;
+        return;
+      }
+
+      container.innerHTML = entries.map(([code, wrapper]) => {
+        const r = wrapper.rule || wrapper;
+        const action = r.proposed_action?.SwitchGateway
+          ? `SwitchGateway -> ${r.proposed_action.SwitchGateway.fallback_gateway} (${r.proposed_action.SwitchGateway.delay_ms}ms)`
+          : JSON.stringify(r.proposed_action || {});
+        return `
+          <div class="rule-card">
+            <div class="rule-top">
+              <span class="rule-code">${escapeHtml(code)}</span>
+              <button class="btn-amber" style="padding: 4px 10px; font-size: 11px;" onclick="rollbackRule('${escapeHtml(code)}')">
+                Rollback
+              </button>
+            </div>
+            <div class="meta-grid">
+              <div><div class="meta-k">Rule ID</div><div class="meta-v">${escapeHtml(r.rule_id || "-")}</div></div>
+              <div><div class="meta-k">Category</div><div class="meta-v">${escapeHtml(r.proposed_category || "-")}</div></div>
+              <div><div class="meta-k">Max Retries</div><div class="meta-v">${escapeHtml(r.max_retries ?? "-")}</div></div>
+              <div><div class="meta-k">Witness</div><div class="meta-v">${escapeHtml(r.proof_witness || "-")}</div></div>
+            </div>
+            <div style="margin-top:8px; font-size:12px;">
+              <span class="meta-k">Action:</span> <span class="meta-v text-green">${escapeHtml(action)}</span>
+            </div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderGatewayState(stateData) {
+      const container = document.getElementById("gatewayStateList");
+      if (!stateData || typeof stateData !== "object") {
+        container.innerHTML = `<div class="empty-state">No gateway state returned from /v1/state.</div>`;
+        return;
+      }
+
+      const source = stateData.gateways && typeof stateData.gateways === "object" ? stateData.gateways : stateData;
+      const entries = Object.entries(source);
+      document.getElementById("gwCount").textContent = `${entries.length} Gateways`;
+
+      if (!entries.length) {
+        container.innerHTML = `<div class="empty-state">No gateways registered in /v1/state yet.</div>`;
+        return;
+      }
+
+      container.innerHTML = entries.map(([gwName, profile]) => {
+        const fields = (profile && typeof profile === "object")
+          ? Object.entries(profile).slice(0, 8).map(([k, v]) => {
+              const display = typeof v === "object" ? JSON.stringify(v) : String(v);
+              return `<div><div class="meta-k">${escapeHtml(k)}</div><div class="meta-v">${escapeHtml(display)}</div></div>`;
+            }).join("")
+          : `<div><div class="meta-v">${escapeHtml(String(profile))}</div></div>`;
+
+        return `
+          <div class="gw-card">
+            <div class="rule-top">
+              <span class="rule-code" style="text-transform: uppercase;">${escapeHtml(gwName)}</span>
+              <span class="tag gw">REGISTERED</span>
+            </div>
+            <div class="meta-grid">${fields}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function pollAll() {
+      if (pollInFlight) return;
+      pollInFlight = true;
+      const t0 = performance.now();
+      try {
+        const [mRes, rRes, sRes] = await Promise.all([
+          fetch(`${API_BASE}/metrics`),
+          fetch(`${API_BASE}/v1/ai/active-rules`),
+          fetch(`${API_BASE}/v1/state`)
+        ]);
+
+        const elapsed = performance.now() - t0;
+        if (!mRes.ok) throw new Error(`HTTP ${mRes.status}`);
+
+        setConn(true, elapsed);
+        renderMetrics(parsePrometheus(await mRes.text()));
+        if (rRes.ok) renderActiveRules(await rRes.json());
+        if (sRes.ok) renderGatewayState(await sRes.json());
+      } catch (err) {
+        setConn(false, 0);
+      } finally {
+        pollInFlight = false;
+      }
+    }
+
+    async function apiPost(path, payload, label, successTone = "green") {
+      const t0 = performance.now();
+      try {
+        const res = await fetch(`${API_BASE}${path}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const elapsed = performance.now() - t0;
+        const text = await res.text();
+        let parsed = text;
+        try { parsed = JSON.parse(text); } catch {}
+        const tone = res.ok ? successTone : (res.status === 422 ? "amber" : "red");
+        addLog(label, res.status, elapsed, parsed, tone);
+        pollAll();
+      } catch (err) {
+        addLog(label + " (Network Error)", "ERR", performance.now() - t0, String(err), "red");
+      }
+    }
+
+    function sendRoutePing() {
+      const id = "txn_" + Date.now();
+      apiPost("/v1/route", {
+        transaction_id: id,
+        amount: 4999.0,
+        currency: "INR",
+        payment_method: "upi"
+      }, `POST /v1/route (${id})`, "cyan");
+    }
+
+    function sendOrchestrateTx() {
+      const id = "ord_" + Date.now();
+      apiPost("/v1/orchestrate/execute", {
+        transaction_id: id,
+        amount: 4999.0,
+        currency: "INR",
+        idempotency_key: "idem_" + id,
+        payment_method: "upi"
+      }, `POST /v1/orchestrate/execute (${id})`, "cyan");
+    }
+
+    function injectUnsafeRule() {
+      apiPost("/v1/ai/apply-rule", {
+        rule_id: "ai-hallucinated-unsafe-" + (Date.now() % 10000),
+        decline_code: "INSUFFICIENT_FUNDS",
+        proposed_category: "SoftDecline",
+        proposed_action: {
+          SwitchGateway: { fallback_gateway: "cashfree", delay_ms: 50 }
+        },
+        max_retries: 7,
+        proof_witness: "unverified-llm-guess"
+      }, "GUARDRAIL TEST: Unsafe AI Rule Submitted", "red");
+    }
+
+    function applyValidRule() {
+      apiPost("/v1/ai/apply-rule", {
+        rule_id: "ai-timeout-shift-" + (Date.now() % 10000),
+        decline_code: "GATEWAY_TIMEOUT",
+        proposed_category: "SystemError",
+        proposed_action: {
+          SwitchGateway: { fallback_gateway: "cashfree", delay_ms: 250 }
+        },
+        max_retries: 2,
+        proof_witness: "iso8583-timeout-shift-v1"
+      }, "HOT-RELOAD: Valid Proof-Carrying Rule Applied", "green");
+    }
+
+    function rollbackRule(declineCode) {
+      apiPost("/v1/ai/rollback-rule", {
+        decline_code: declineCode
+      }, `ONE-CLICK ROLLBACK (${declineCode})`, "amber");
+    }
+
+    // Start live 1-second polling
+    pollAll();
+    setInterval(() => { if (autoPoll) pollAll(); }, 1000);
+  </script>
+</body>
+</html>
